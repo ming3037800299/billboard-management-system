@@ -8,13 +8,18 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api, getToken } from '../api'
 import { toast } from '../utils/toast'
+import { confirm } from '../utils/confirm'
 import { renderAsync } from 'docx-preview'
 import QRCode from 'qrcode'
+import AppDrawer from './AppDrawer.vue'
+import FlowSteps from './FlowSteps.vue'
 
 const props = defineProps({
   seed: { type: Object, default: null },
+  /** 从广告牌抽屉跳转过来时要直接打开的预定 ID */
+  focusReservationId: { type: Number, default: null },
 })
-const emit = defineEmits(['unauthorized', 'clear-seed'])
+const emit = defineEmits(['unauthorized', 'clear-seed', 'focused', 'go-settings'])
 
 const tab = ref('reservations')
 const loading = ref(false)
@@ -22,8 +27,13 @@ const reservations = ref([])
 const contracts = ref([])
 const billboards = ref([])
 const templates = ref([])
+/** 甲方签约主体 / 签章，用于在生成合同前提示前置条件 */
+const contractSettings = ref(null)
 const filters = reactive({ keyword: '', status: '' })
 const contractFilters = reactive({ keyword: '', status: '' })
+
+/** 预定流程快捷筛选 */
+const quickFilter = ref('all')
 
 const RES_STATUS = {
   CONFIRMED: { label: '已预定', cls: 'is-pending' },
@@ -56,12 +66,130 @@ const EVENT_ACTION = {
   TOKEN_REFRESHED: '刷新签署链接',
 }
 
+/** 流程步骤：预定 → 合同 → 签署 → 归档 → 完成 */
+const FLOW_STEPS = [
+  { key: 'reserved', label: '预定锁定' },
+  { key: 'contract', label: '生成合同' },
+  { key: 'signing', label: '乙方签署' },
+  { key: 'signed', label: '签约归档' },
+  { key: 'completed', label: '完成释放' },
+]
+
+/** 每条预定当前所处阶段（用于筛选、步骤条、下一步按钮）。 */
+function stageOf(r) {
+  if (!r) return 'cancelled'
+  if (r.status === 'CANCELLED') return 'cancelled'
+  if (r.status === 'COMPLETED') return 'completed'
+  if (!r.contract || r.contract.status === 'VOID') return 'toContract'
+  if (r.contract.status === 'PENDING_SIGN') return 'toSign'
+  if (r.contract.status === 'SIGNED') return 'signed'
+  if (r.contract.status === 'COMPLETED') return 'completed'
+  return 'toContract'
+}
+
+function stepIndex(r) {
+  switch (stageOf(r)) {
+    case 'cancelled': return 0
+    case 'toContract': return 1
+    case 'toSign': return 2
+    case 'signed': return 3
+    case 'completed': return 4
+    default: return 1
+  }
+}
+
+function stepState(r) {
+  if (stageOf(r) === 'cancelled') return 'cancelled'
+  if (r?.contract?.status === 'VOID') return 'void'
+  return 'normal'
+}
+
+function terminalLabel(r) {
+  if (stageOf(r) === 'cancelled') return '已取消'
+  if (r?.contract?.status === 'VOID') return '合同已作废'
+  return ''
+}
+
+/** 行内“下一步”主操作：让关键动作不再藏在详情弹窗里。 */
+function nextActionOf(r) {
+  const stage = stageOf(r)
+  if (stage === 'toContract') {
+    return { type: 'generate', label: '生成合同', primary: true, hint: '选择模板生成 Word 合同，再复制签署链接发给乙方' }
+  }
+  if (stage === 'toSign') {
+    return { type: 'copyLink', label: '复制签署链接', primary: true, hint: '链接已生成，复制后发给乙方完成签署' }
+  }
+  if (stage === 'signed') {
+    return { type: 'viewContract', label: '查看合同', primary: false, hint: '合同已签署，租期内保持生效' }
+  }
+  if (stage === 'completed') {
+    return { type: 'detail', label: '查看详情', primary: false, hint: '合同已完成，广告牌已释放' }
+  }
+  return { type: 'detail', label: '查看详情', primary: false, hint: '预定已取消，广告牌已释放' }
+}
+
+const QUICK_FILTERS = [
+  { key: 'all', label: '全部' },
+  { key: 'todo', label: '待我处理' },
+  { key: 'toContract', label: '待生成合同' },
+  { key: 'toSign', label: '待签署' },
+  { key: 'signed', label: '已签约' },
+  { key: 'done', label: '已完成 / 取消' },
+]
+
+function matchesQuickFilter(r) {
+  const kw = filters.keyword.trim().toLowerCase()
+  if (kw) {
+    const haystack = [r.reservationNo, r.tenantName, r.billboardCode, r.billboardName]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    if (!haystack.includes(kw)) return false
+  }
+  const stage = stageOf(r)
+  if (quickFilter.value === 'all') return true
+  if (quickFilter.value === 'todo') return stage === 'toContract' || stage === 'toSign'
+  if (quickFilter.value === 'done') return stage === 'completed' || stage === 'cancelled'
+  return stage === quickFilter.value
+}
+
+const visibleReservations = computed(() =>
+  reservations.value.filter(matchesQuickFilter),
+)
+
+const stageCounts = computed(() => {
+  const counts = {
+    all: reservations.value.length,
+    todo: 0,
+    toContract: 0,
+    toSign: 0,
+    signed: 0,
+    done: 0,
+  }
+  for (const r of reservations.value) {
+    const stage = stageOf(r)
+    if (stage === 'toContract') counts.toContract += 1
+    else if (stage === 'toSign') counts.toSign += 1
+    else if (stage === 'signed') counts.signed += 1
+    else counts.done += 1
+  }
+  counts.todo = counts.toContract + counts.toSign
+  return counts
+})
+
 const stats = computed(() => ({
   total: reservations.value.length,
-  pending: reservations.value.filter((r) => r.status === 'CONFIRMED').length,
-  signed: reservations.value.filter((r) => r.status === 'SIGNED').length,
+  todo: stageCounts.value.todo,
+  toContract: stageCounts.value.toContract,
+  toSign: stageCounts.value.toSign,
+  signed: stageCounts.value.signed,
   contracts: contracts.value.length,
 }))
+
+function setQuickFilter(key) {
+  quickFilter.value = key
+  tab.value = 'reservations'
+}
 
 const availableBillboards = computed(() =>
   billboards.value.filter((b) => !b.deleted && (b.status === 'AVAILABLE' || b.id === Number(form.billboardId))),
@@ -80,7 +208,8 @@ function handleError(e, fallback) {
 
 async function loadReservations() {
   try {
-    reservations.value = await api.reservations(cleanParams(filters))
+    // 一次取回全部预定，快捷筛选 / 统计在前端计算，切换筛选无需等待请求
+    reservations.value = await api.reservations({})
   } catch (e) {
     handleError(e, '预定列表加载失败')
   }
@@ -97,12 +226,14 @@ async function loadContracts() {
 async function loadAll() {
   loading.value = true
   try {
-    const [billboardList, templateList] = await Promise.all([
+    const [billboardList, templateList, settings] = await Promise.all([
       api.adminList({}),
       api.contractTemplates(),
+      api.contractSettings().catch(() => null),
     ])
     billboards.value = billboardList
     templates.value = templateList
+    contractSettings.value = settings
     await Promise.all([loadReservations(), loadContracts()])
   } catch (e) {
     handleError(e, '预定与合同数据加载失败')
@@ -118,13 +249,7 @@ function cleanParams(source) {
   return params
 }
 
-let reservationSearchTimer = null
 let contractSearchTimer = null
-watch(() => filters.keyword, () => {
-  clearTimeout(reservationSearchTimer)
-  reservationSearchTimer = setTimeout(loadReservations, 350)
-})
-watch(() => filters.status, loadReservations)
 watch(() => contractFilters.keyword, () => {
   clearTimeout(contractSearchTimer)
   contractSearchTimer = setTimeout(loadContracts, 350)
@@ -134,7 +259,6 @@ watch(() => contractFilters.status, loadContracts)
 onMounted(loadAll)
 
 onBeforeUnmount(() => {
-  clearTimeout(reservationSearchTimer)
   clearTimeout(contractSearchTimer)
   revokePreviewUrls()
 })
@@ -238,6 +362,7 @@ function openCreate(billboard = null) {
 }
 
 function openEdit(reservation) {
+  detailOpen.value = false
   Object.assign(form, {
     billboardId: reservation.billboardId,
     tenantType: reservation.tenantType,
@@ -297,15 +422,21 @@ async function saveReservation() {
       specialTerms: form.specialTerms,
       remark: form.remark,
     }
+    let savedId = editingId.value
     if (isEditing.value) {
       await api.updateReservation(editingId.value, body)
       toast('预定信息已更新')
     } else {
-      await api.createReservation(body)
+      const created = await api.createReservation(body)
+      savedId = created?.id
       toast('预定已创建，广告牌已锁定为「已预定」')
     }
     formOpen.value = false
     await Promise.all([loadReservations(), loadContracts(), loadBillboards()])
+    // 保存后直接打开详情，展示流程进度与「下一步生成合同」
+    if (savedId) {
+      await openReservation(savedId)
+    }
   } catch (e) {
     handleError(e, '预定保存失败')
   } finally {
@@ -354,14 +485,98 @@ const signingUrl = computed(() => {
   const path = currentContract.value?.signingPath
   return path ? window.location.origin + path : ''
 })
-const canGenerate = computed(() =>
-  currentReservation.value?.status === 'CONFIRMED'
-  && (!currentContract.value || currentContract.value.status === 'VOID'),
-)
 const canUploadSigned = computed(() =>
   currentReservation.value
   && ['CONFIRMED'].includes(currentReservation.value.status),
 )
+
+/** 详情抽屉内的流程状态与下一步动作 */
+const detailNextAction = computed(() =>
+  currentReservation.value ? nextActionOf(currentReservation.value) : null,
+)
+const detailStepIndex = computed(() =>
+  currentReservation.value ? stepIndex(currentReservation.value) : 0,
+)
+const detailStepState = computed(() =>
+  currentReservation.value ? stepState(currentReservation.value) : 'normal',
+)
+const detailTerminalLabel = computed(() =>
+  currentReservation.value ? terminalLabel(currentReservation.value) : '',
+)
+
+/** 生成合同的前置条件：甲方主体与电子签章是否已配置。 */
+const settingsReady = computed(() =>
+  !!contractSettings.value?.partyAName && !!contractSettings.value?.hasSeal,
+)
+const settingsMissingText = computed(() => {
+  const missing = []
+  if (!contractSettings.value?.partyAName) missing.push('甲方主体')
+  if (!contractSettings.value?.hasSeal) missing.push('电子签章')
+  return missing.length ? missing.join('、') : ''
+})
+
+/** 表格行内“下一步”按钮：待生成合同打开详情，签署中直接复制链接，已签直接预览。 */
+function handleRowNext(r) {
+  const action = nextActionOf(r)
+  if (action.type === 'copyLink') {
+    copySigningLinkFor(r)
+    return
+  }
+  if (action.type === 'viewContract') {
+    previewContractRow(r.contract)
+    return
+  }
+  openReservation(r.id)
+}
+
+/** 详情抽屉顶端主按钮：按当前阶段执行对应动作。 */
+async function runNextAction() {
+  const action = detailNextAction.value
+  if (!action || !currentReservation.value) return
+  if (action.type === 'generate') {
+    await generateContract()
+    return
+  }
+  if (action.type === 'copyLink') {
+    await copySigningLink()
+    return
+  }
+  if (action.type === 'viewContract') {
+    previewCurrentContract()
+  }
+}
+
+/** 复制文本（优先 Clipboard API，失败时回退到 textarea）。 */
+async function copyText(text, successMessage) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toast(successMessage)
+  } catch (e) {
+    const input = document.createElement('textarea')
+    input.value = text
+    document.body.appendChild(input)
+    input.select()
+    try {
+      document.execCommand('copy')
+      toast(successMessage)
+    } catch (err) {
+      toast('复制失败，请手动选中链接复制', 'error')
+    } finally {
+      document.body.removeChild(input)
+    }
+  }
+}
+
+/** 表格行内复制签署链接（不必先打开详情）。 */
+function copySigningLinkFor(r) {
+  const path = r?.contract?.signingPath
+  if (!path) {
+    openReservation(r.id)
+    return
+  }
+  copyText(window.location.origin + path, '签署链接已复制')
+}
 
 async function openReservation(id) {
   detailOpen.value = true
@@ -382,6 +597,20 @@ async function openReservation(id) {
   await nextTick()
   renderQr()
 }
+
+// 从广告牌抽屉跳转过来：直接打开指定预定。
+// 放到组件挂载之后再打开抽屉，避免 Teleport 在挂载过程中提前插入内容导致根节点重复。
+function applyFocusReservation(id) {
+  if (!id) return
+  tab.value = 'reservations'
+  openReservation(id)
+  emit('focused')
+}
+
+onMounted(() => applyFocusReservation(props.focusReservationId))
+watch(() => props.focusReservationId, (id) => {
+  if (id) applyFocusReservation(id)
+})
 
 async function openContract(id) {
   detailOpen.value = true
@@ -430,25 +659,12 @@ async function renderQr() {
 
 watch(signingUrl, () => nextTick(renderQr))
 
+// 模板异步加载完成后补选默认模板，避免详情先打开时生成按钮无模板可选
+watch(detailTemplates, () => initTemplateSelection())
+
 async function copySigningLink() {
   if (!signingUrl.value) return
-  try {
-    await navigator.clipboard.writeText(signingUrl.value)
-    toast('签署链接已复制')
-  } catch (e) {
-    const input = document.createElement('textarea')
-    input.value = signingUrl.value
-    document.body.appendChild(input)
-    input.select()
-    try {
-      document.execCommand('copy')
-      toast('签署链接已复制')
-    } catch (err) {
-      toast('复制失败，请手动选中链接复制', 'error')
-    } finally {
-      document.body.removeChild(input)
-    }
-  }
+  await copyText(signingUrl.value, '签署链接已复制')
 }
 
 async function generateContract() {
@@ -477,6 +693,8 @@ async function refreshSigningLink() {
     contractDetail.value = await api.refreshContractLink(currentContract.value.id)
     reservationDetail.value = contractDetail.value.reservation
     toast('签署链接已刷新，旧链接已失效')
+    // 同步列表中的签署链接，避免行内“复制签署链接”仍复制旧地址
+    await loadReservations()
     await nextTick()
     renderQr()
   } catch (e) {
@@ -486,7 +704,13 @@ async function refreshSigningLink() {
 
 async function completeContract() {
   if (!currentContract.value) return
-  if (!window.confirm(`确认结束合同「${currentContract.value.contractNo}」？广告牌将恢复为可租赁。`)) return
+  const ok = await confirm({
+    title: '结束合同并释放广告牌？',
+    message: `确认结束合同「${currentContract.value.contractNo}」？结束后广告牌将恢复为可租赁，合同文件仍会保留。`,
+    confirmText: '结束合同',
+    danger: true,
+  })
+  if (!ok) return
   try {
     contractDetail.value = await api.completeContract(currentContract.value.id)
     reservationDetail.value = contractDetail.value.reservation
@@ -753,23 +977,47 @@ function canEditReservation(reservation) {
 <template>
   <section class="contract-workspace">
     <div class="cw-head">
-      <div class="cw-stats">
-        <div class="cw-stat">
-          <span class="cw-stat-label">预定总数</span>
-          <strong>{{ stats.total }}</strong>
-        </div>
-        <div class="cw-stat">
-          <span class="cw-stat-label">已预定待签</span>
-          <strong class="is-amber">{{ stats.pending }}</strong>
-        </div>
-        <div class="cw-stat">
+      <div class="cw-stats cw-stats-actions">
+        <button
+          class="cw-stat"
+          :class="{ 'is-active': quickFilter === 'todo', 'is-primary': stats.todo > 0 }"
+          type="button"
+          @click="setQuickFilter('todo')"
+        >
+          <span class="cw-stat-label">待我处理</span>
+          <strong class="is-amber">{{ stats.todo }}</strong>
+          <span class="cw-stat-sub">待生成 / 待签署</span>
+        </button>
+        <button
+          class="cw-stat"
+          :class="{ 'is-active': quickFilter === 'toContract' }"
+          type="button"
+          @click="setQuickFilter('toContract')"
+        >
+          <span class="cw-stat-label">待生成合同</span>
+          <strong>{{ stats.toContract }}</strong>
+          <span class="cw-stat-sub">预定已锁定</span>
+        </button>
+        <button
+          class="cw-stat"
+          :class="{ 'is-active': quickFilter === 'toSign' }"
+          type="button"
+          @click="setQuickFilter('toSign')"
+        >
+          <span class="cw-stat-label">待乙方签署</span>
+          <strong class="is-amber">{{ stats.toSign }}</strong>
+          <span class="cw-stat-sub">链接已可发送</span>
+        </button>
+        <button
+          class="cw-stat"
+          :class="{ 'is-active': quickFilter === 'signed' }"
+          type="button"
+          @click="setQuickFilter('signed')"
+        >
           <span class="cw-stat-label">已签约</span>
           <strong class="is-green">{{ stats.signed }}</strong>
-        </div>
-        <div class="cw-stat">
-          <span class="cw-stat-label">合同档案</span>
-          <strong>{{ stats.contracts }}</strong>
-        </div>
+          <span class="cw-stat-sub">租期内生效</span>
+        </button>
       </div>
       <div class="cw-head-actions">
         <button class="btn btn-ghost" type="button" :disabled="loading" @click="loadAll">
@@ -777,6 +1025,12 @@ function canEditReservation(reservation) {
         </button>
         <button class="btn btn-primary" type="button" @click="openCreate()">新增预定</button>
       </div>
+    </div>
+
+    <div class="cw-flow-guide">
+      <span class="cw-flow-guide-label">签约流程</span>
+      <FlowSteps :steps="FLOW_STEPS" :current="-1" />
+      <span class="cw-flow-guide-tip">每行末尾的蓝色按钮就是当前该做的一步</span>
     </div>
 
     <div class="cw-tabs">
@@ -787,6 +1041,7 @@ function canEditReservation(reservation) {
         @click="tab = 'reservations'"
       >
         预定记录
+        <span class="cw-tab-count">{{ reservations.length }}</span>
       </button>
       <button
         class="cw-tab"
@@ -795,96 +1050,120 @@ function canEditReservation(reservation) {
         @click="tab = 'contracts'"
       >
         合同档案
+        <span class="cw-tab-count">{{ contracts.length }}</span>
       </button>
-      <span class="cw-tab-hint">选中广告牌点「预定」可自动带入关键信息</span>
+      <span class="cw-tab-hint">从广告牌管理点「预定」可自动带入关键信息</span>
     </div>
 
     <!-- 预定列表 -->
     <div v-if="tab === 'reservations'" class="cw-panel">
-      <div class="cw-filters">
-        <input v-model="filters.keyword" type="search" placeholder="搜索预定编号 / 乙方 / 广告牌编号">
-        <select v-model="filters.status">
-          <option value="">全部预定状态</option>
-          <option value="CONFIRMED">已预定</option>
-          <option value="SIGNED">已签约</option>
-          <option value="COMPLETED">已完成</option>
-          <option value="CANCELLED">已取消</option>
-        </select>
+      <div class="cw-quick-bar">
+        <div class="cw-quick-filters" role="group" aria-label="按流程阶段筛选">
+          <button
+            v-for="f in QUICK_FILTERS"
+            :key="f.key"
+            class="cw-quick-chip"
+            :class="{ active: quickFilter === f.key }"
+            type="button"
+            :aria-pressed="quickFilter === f.key"
+            @click="quickFilter = f.key"
+          >
+            {{ f.label }}
+            <span class="cw-quick-count">{{ stageCounts[f.key] }}</span>
+          </button>
+        </div>
+        <input
+          v-model="filters.keyword"
+          class="cw-search-input"
+          type="search"
+          placeholder="搜索预定编号 / 乙方 / 广告牌编号"
+        >
       </div>
 
       <div class="cw-table-wrap">
-        <table class="cw-table">
+        <table class="cw-table cw-res-table">
           <thead>
             <tr>
-              <th>预定编号</th>
-              <th>广告牌</th>
-              <th>乙方</th>
+              <th>预定信息</th>
+              <th>广告牌 / 乙方</th>
               <th>投放期限</th>
               <th class="num">合同金额</th>
-              <th>预定状态</th>
-              <th>合同</th>
-              <th class="actions">操作</th>
+              <th>流程进度</th>
+              <th class="actions">下一步</th>
             </tr>
           </thead>
           <tbody>
             <tr v-if="loading && !reservations.length">
-              <td colspan="8" class="cw-empty">正在加载…</td>
+              <td colspan="6" class="cw-empty">正在加载…</td>
             </tr>
-            <tr v-else-if="!reservations.length">
-              <td colspan="8" class="cw-empty">暂无预定记录。可在广告牌管理列表选择一块牌发起预定。</td>
+            <tr v-else-if="!visibleReservations.length">
+              <td colspan="6" class="cw-empty">
+                <div>{{ quickFilter === 'all' ? '暂无预定记录。可在广告牌管理列表选择一块牌发起预定。' : '当前筛选下没有预定记录。' }}</div>
+                <button
+                  v-if="quickFilter !== 'all'"
+                  class="btn btn-ghost btn-sm"
+                  type="button"
+                  @click="quickFilter = 'all'"
+                >查看全部预定</button>
+              </td>
             </tr>
-            <tr v-for="r in reservations" :key="r.id" class="cw-row" @click="openReservation(r.id)">
+            <tr
+              v-for="r in visibleReservations"
+              :key="r.id"
+              class="cw-row"
+              :class="{ 'is-todo': ['toContract', 'toSign'].includes(stageOf(r)) }"
+              @click="openReservation(r.id)"
+            >
               <td>
                 <strong class="cw-code">{{ r.reservationNo }}</strong>
                 <div class="cw-sub">{{ fmtTime(r.createdAt) }}</div>
+                <span class="cw-badge tiny" :class="resBadge(r.status).cls">{{ r.statusLabel }}</span>
               </td>
               <td>
                 <div class="cw-cell-main">{{ r.billboardName }}</div>
                 <div class="cw-sub">{{ r.billboardCode }} · {{ r.billboardRoad || '—' }}</div>
-              </td>
-              <td>
-                <div class="cw-cell-main">{{ r.tenantName }}</div>
-                <div class="cw-sub">{{ r.tenantTypeLabel }} · {{ r.tenantPhone || '未填电话' }}</div>
+                <div class="cw-sub">{{ r.tenantName }}</div>
               </td>
               <td>
                 <div>{{ fmtDate(r.startDate) }} 至 {{ fmtDate(r.endDate) }}</div>
                 <div class="cw-sub">{{ r.leaseDuration }}</div>
               </td>
               <td class="num">¥{{ money(r.totalAmount) }}</td>
-              <td><span class="cw-badge" :class="resBadge(r.status).cls">{{ r.statusLabel }}</span></td>
-              <td>
-                <template v-if="r.contract">
-                  <div class="cw-cell-main">{{ r.contract.contractNo }}</div>
-                  <div class="cw-sub">
-                    <span class="cw-badge tiny" :class="contractBadge(r.contract.status).cls">
-                      {{ r.contract.statusLabel }}
-                    </span>
-                    <span v-if="r.contract.canSign" class="cw-sign-hint">待乙方签署</span>
-                  </div>
-                </template>
-                <span v-else class="cw-sub">未生成</span>
+              <td class="cw-flow-cell">
+                <FlowSteps
+                  :steps="FLOW_STEPS"
+                  :current="stepIndex(r)"
+                  :state="stepState(r)"
+                  compact
+                />
+                <div v-if="r.contract" class="cw-sub cw-flow-sub">
+                  {{ r.contract.contractNo }}
+                  <span class="cw-badge tiny" :class="contractBadge(r.contract.status).cls">
+                    {{ r.contract.statusLabel }}
+                  </span>
+                </div>
+                <div v-else class="cw-sub cw-flow-sub">未生成合同</div>
+                <div v-if="terminalLabel(r)" class="cw-sub cw-flow-terminal">{{ terminalLabel(r) }}</div>
               </td>
               <td class="actions" @click.stop>
-                <button class="link-btn" type="button" @click="openReservation(r.id)">详情</button>
                 <button
-                  v-if="canEditReservation(r)"
+                  class="btn btn-sm"
+                  :class="nextActionOf(r).primary ? 'btn-primary' : 'btn-ghost'"
+                  type="button"
+                  @click="handleRowNext(r)"
+                >{{ nextActionOf(r).label }}</button>
+                <button
+                  v-if="nextActionOf(r).type !== 'detail'"
                   class="link-btn"
                   type="button"
-                  @click="openEdit(r)"
-                >编辑</button>
-                <button
-                  v-if="r.status === 'CONFIRMED'"
-                  class="link-btn danger"
-                  type="button"
-                  @click="askCancel(r)"
-                >取消</button>
+                  @click="openReservation(r.id)"
+                >详情</button>
               </td>
             </tr>
           </tbody>
         </table>
       </div>
     </div>
-
     <!-- 合同列表 -->
     <div v-else class="cw-panel">
       <div class="cw-filters">
@@ -1087,189 +1366,213 @@ function canEditReservation(reservation) {
     </div>
   </div>
 
-  <!-- 预定 / 合同详情 -->
-  <div v-if="detailOpen" class="cw-overlay" @click.self="closeDetail">
-    <div class="cw-dialog cw-dialog-detail">
-      <header class="cw-dialog-head">
-        <div>
-          <h3>
-            {{ currentContract ? currentContract.contractNo : (currentReservation?.reservationNo || '预定详情') }}
-            <span v-if="currentContract" class="cw-badge" :class="contractBadge(currentContract.status).cls">
-              {{ currentContract.statusLabel }}
-            </span>
-            <span v-else-if="currentReservation" class="cw-badge" :class="resBadge(currentReservation.status).cls">
-              {{ currentReservation.statusLabel }}
-            </span>
-          </h3>
-          <p v-if="currentReservation">
-            {{ currentReservation.billboardName }} · {{ tenantLabel(currentReservation) }}
-          </p>
-        </div>
-        <button class="cw-close" type="button" @click="closeDetail">×</button>
-      </header>
+  <!-- 预定 / 合同详情：右侧抽屉，保留列表上下文 -->
+  <AppDrawer
+    :open="detailOpen"
+    :title="currentContract ? currentContract.contractNo : (currentReservation?.reservationNo || '预定详情')"
+    :subtitle="currentReservation ? `${currentReservation.billboardName} · ${tenantLabel(currentReservation)}` : ''"
+    width="620px"
+    @close="closeDetail"
+  >
+    <template #header-actions>
+      <span v-if="currentContract" class="cw-badge" :class="contractBadge(currentContract.status).cls">
+        {{ currentContract.statusLabel }}
+      </span>
+      <span v-else-if="currentReservation" class="cw-badge" :class="resBadge(currentReservation.status).cls">
+        {{ currentReservation.statusLabel }}
+      </span>
+    </template>
 
-      <div class="cw-dialog-body">
-        <div v-if="detailLoading" class="cw-empty">正在加载详情…</div>
+    <div v-if="detailLoading" class="cw-empty">正在加载详情…</div>
 
-        <template v-else-if="currentReservation">
-          <section class="cw-detail-section">
-            <div class="cw-section-head">
-              <h4>预定信息</h4>
-              <span>{{ currentReservation.reservationNo }}</span>
-            </div>
-            <div class="cw-info-grid">
-              <div><span>乙方</span><strong>{{ currentReservation.tenantName }}</strong></div>
-              <div><span>主体类型</span><strong>{{ currentReservation.tenantTypeLabel }}</strong></div>
-              <div><span>证件号码</span><strong>{{ currentReservation.tenantIdNumber || '—' }}</strong></div>
-              <div><span>联系人 / 电话</span><strong>{{ currentReservation.tenantContact || '—' }} / {{ currentReservation.tenantPhone || '—' }}</strong></div>
-              <div><span>投放期限</span><strong>{{ fmtDate(currentReservation.startDate) }} 至 {{ fmtDate(currentReservation.endDate) }}（{{ currentReservation.leaseDuration }}）</strong></div>
-              <div><span>合同金额</span><strong>¥{{ money(currentReservation.totalAmount) }}</strong></div>
-              <div><span>定金</span><strong>¥{{ money(currentReservation.depositAmount) }}</strong></div>
-              <div><span>付款方式</span><strong>{{ currentReservation.paymentTerms || '—' }}</strong></div>
-              <div class="span-2"><span>广告内容</span><strong>{{ currentReservation.adContent || '—' }}</strong></div>
-              <div class="span-2"><span>特殊约定</span><strong>{{ currentReservation.specialTerms || '—' }}</strong></div>
-              <div v-if="currentReservation.cancelReason" class="span-2">
-                <span>取消原因</span><strong>{{ currentReservation.cancelReason }}</strong>
-              </div>
-            </div>
-            <div class="cw-detail-actions">
-              <button
-                v-if="canEditReservation(currentReservation)"
-                class="btn btn-ghost"
-                type="button"
-                @click="openEdit(currentReservation)"
-              >编辑预定</button>
-              <button
-                v-if="currentReservation.status === 'CONFIRMED'"
-                class="btn btn-danger"
-                type="button"
-                @click="askCancel(currentReservation)"
-              >取消预定</button>
-            </div>
-          </section>
-
-          <section class="cw-detail-section">
-            <div class="cw-section-head">
-              <h4>合同</h4>
-              <span v-if="currentContract">
-                {{ currentContract.sourceLabel }} · {{ currentContract.templateName || '线下回签' }}
-              </span>
-            </div>
-
-            <div v-if="!currentContract" class="cw-contract-empty">
-              <div>
-                <strong>尚未生成合同</strong>
-                <p>系统会读取上方广告牌快照、甲方预设信息与签章，按模板生成 Word 合同。</p>
-              </div>
-              <div class="cw-generate-row">
-                <select v-model="selectedTemplateId">
-                  <option v-for="t in detailTemplates" :key="t.id" :value="t.id">
-                    {{ t.name }}{{ t.defaultTemplate ? '（默认）' : '' }}
-                  </option>
-                </select>
-                <button class="btn btn-primary" type="button" :disabled="generating || !detailTemplates.length" @click="generateContract">
-                  {{ generating ? '生成中…' : '生成合同' }}
-                </button>
-                <button v-if="canUploadSigned" class="btn btn-ghost" type="button" @click="openUpload">上传线下已签合同</button>
-              </div>
-              <p v-if="!detailTemplates.length" class="cw-warn">
-                还没有可用模板，请先到「签约设置」上传或启用模板。
-              </p>
-            </div>
-
-            <template v-else>
-              <div class="cw-info-grid">
-                <div><span>合同编号</span><strong>{{ currentContract.contractNo }}</strong></div>
-                <div><span>合同状态</span><strong>{{ currentContract.statusLabel }}</strong></div>
-                <div><span>来源</span><strong>{{ currentContract.sourceLabel }}</strong></div>
-                <div><span>模板</span><strong>{{ currentContract.templateName || '线下回签件' }}</strong></div>
-                <div><span>签署人</span><strong>{{ currentContract.signerName || '待签署' }}</strong></div>
-                <div><span>签署时间</span><strong>{{ currentContract.signedAt ? fmtTime(currentContract.signedAt) : '—' }}</strong></div>
-                <div v-if="currentContract.voidReason" class="span-2"><span>作废原因</span><strong>{{ currentContract.voidReason }}</strong></div>
-              </div>
-
-              <div v-if="currentContract.status === 'PENDING_SIGN'" class="cw-sign-box">
-                <div class="cw-sign-main">
-                  <h5>乙方签署链接</h5>
-                  <p>把链接或二维码发给乙方，乙方无需登录即可查看合同并手写签名或上传签名图片。</p>
-                  <div class="cw-sign-link-row">
-                    <input :value="signingUrl" readonly>
-                    <button class="btn btn-primary btn-sm" type="button" @click="copySigningLink">复制链接</button>
-                    <button class="btn btn-ghost btn-sm" type="button" @click="refreshSigningLink">刷新链接</button>
-                  </div>
-                  <div class="cw-sign-expiry">
-                    链接有效期至 {{ fmtTime(currentContract.signTokenExpiresAt) }}
-                    <span v-if="!signingUrl" class="cw-warn">· 当前链接已失效，请刷新</span>
-                  </div>
-                </div>
-                <canvas ref="qrCanvas" class="cw-qr" width="152" height="152"></canvas>
-              </div>
-
-              <div class="cw-contract-actions">
-                <button class="btn btn-ghost" type="button" @click="previewCurrentContract">预览合同</button>
-                <button
-                  class="btn btn-ghost"
-                  type="button"
-                  @click="downloadAdminFile(`/api/admin/contracts/${currentContract.id}/download`, currentContract.currentFileName || currentContract.contractNo + '.docx')"
-                >下载当前文件</button>
-                <button
-                  v-if="canUploadSigned"
-                  class="btn btn-ghost"
-                  type="button"
-                  @click="openUpload"
-                >上传回签件</button>
-                <button
-                  v-if="['PENDING_SIGN', 'SIGNED'].includes(currentContract.status)"
-                  class="btn btn-danger"
-                  type="button"
-                  @click="askVoid"
-                >作废合同</button>
-                <button
-                  v-if="currentContract.status === 'SIGNED'"
-                  class="btn btn-ghost"
-                  type="button"
-                  @click="completeContract"
-                >结束合同</button>
-                <button
-                  v-if="currentContract.status === 'VOID' && currentReservation?.status === 'CONFIRMED'"
-                  class="btn btn-primary"
-                  type="button"
-                  :disabled="generating"
-                  @click="generateContract"
-                >{{ generating ? '生成中…' : '重新生成合同' }}</button>
-              </div>
-
-              <div v-if="detailFiles.length" class="cw-file-list">
-                <h5>文件版本</h5>
-                <div v-for="f in detailFiles" :key="f.id" class="cw-file-row">
-                  <span class="cw-file-type">{{ FILE_TYPE[f.fileType] || f.fileType }}</span>
-                  <span class="cw-file-name">{{ f.originalName || '合同文件' }}</span>
-                  <span class="cw-file-size">{{ Math.max(1, Math.round((f.fileSize || 0) / 1024)) }} KB</span>
-                  <button
-                    class="link-btn"
-                    type="button"
-                    @click="downloadAdminFile(f.downloadUrl, f.originalName)"
-                  >下载</button>
-                </div>
-              </div>
-
-              <div v-if="detailEvents.length" class="cw-event-list">
-                <h5>操作记录</h5>
-                <div v-for="ev in detailEvents" :key="ev.id" class="cw-event-row">
-                  <span class="cw-event-dot"></span>
-                  <div>
-                    <strong>{{ EVENT_ACTION[ev.action] || ev.action }}</strong>
-                    <span class="cw-event-meta">{{ ev.actorType === 'TENANT' ? '乙方' : (ev.actorType === 'SYSTEM' ? '系统' : '管理员') }} · {{ fmtTime(ev.createdAt) }}</span>
-                    <p v-if="ev.detail">{{ ev.detail }}</p>
-                  </div>
-                </div>
-              </div>
-            </template>
-          </section>
-        </template>
+    <template v-else-if="currentReservation">
+      <!-- 流程进度 -->
+      <div class="cw-drawer-flow">
+        <FlowSteps
+          :steps="FLOW_STEPS"
+          :current="detailStepIndex"
+          :state="detailStepState"
+        />
+        <div v-if="detailTerminalLabel" class="cw-flow-terminal-note">{{ detailTerminalLabel }}</div>
       </div>
-    </div>
-  </div>
+
+      <!-- 下一步：只给当前该做的一个主操作 -->
+      <div
+        v-if="detailNextAction && detailNextAction.type !== 'detail'"
+        class="cw-next-card"
+        :class="'is-' + detailNextAction.type"
+      >
+        <div class="cw-next-head">
+          <span>下一步</span>
+          <strong>{{ detailNextAction.label }}</strong>
+        </div>
+        <p>{{ detailNextAction.hint }}</p>
+        <div class="cw-next-actions">
+          <template v-if="detailNextAction.type === 'generate'">
+            <select v-model="selectedTemplateId" class="cw-next-template" aria-label="合同模板">
+              <option v-for="t in detailTemplates" :key="t.id" :value="t.id">
+                {{ t.name }}{{ t.defaultTemplate ? '（默认）' : '' }}
+              </option>
+            </select>
+            <button
+              class="btn btn-primary"
+              type="button"
+              :disabled="generating || !detailTemplates.length || !settingsReady"
+              @click="runNextAction"
+            >{{ generating ? '生成中…' : '生成合同' }}</button>
+            <button class="btn btn-ghost" type="button" @click="openUpload">已有线下合同</button>
+          </template>
+          <template v-else-if="detailNextAction.type === 'copyLink'">
+            <button class="btn btn-primary" type="button" @click="runNextAction">复制签署链接</button>
+          </template>
+          <template v-else-if="detailNextAction.type === 'viewContract'">
+            <button class="btn btn-primary" type="button" @click="runNextAction">预览合同</button>
+          </template>
+        </div>
+        <p v-if="detailNextAction.type === 'generate' && !settingsReady" class="cw-warn cw-setup-warn">
+          生成合同前需要先在「签约设置」完成：{{ settingsMissingText }}。
+          <button class="link-btn" type="button" @click="$emit('go-settings')">去签约设置 →</button>
+        </p>
+        <p v-if="detailNextAction.type === 'generate' && !detailTemplates.length" class="cw-warn">
+          还没有可用模板，请先到「签约设置」上传或启用模板。
+        </p>
+      </div>
+
+      <section class="cw-detail-section">
+        <div class="cw-section-head">
+          <h4>预定信息</h4>
+          <span>{{ currentReservation.reservationNo }}</span>
+        </div>
+        <div class="cw-info-grid">
+          <div><span>乙方</span><strong>{{ currentReservation.tenantName }}</strong></div>
+          <div><span>主体类型</span><strong>{{ currentReservation.tenantTypeLabel }}</strong></div>
+          <div><span>证件号码</span><strong>{{ currentReservation.tenantIdNumber || '—' }}</strong></div>
+          <div><span>联系人 / 电话</span><strong>{{ currentReservation.tenantContact || '—' }} / {{ currentReservation.tenantPhone || '—' }}</strong></div>
+          <div><span>投放期限</span><strong>{{ fmtDate(currentReservation.startDate) }} 至 {{ fmtDate(currentReservation.endDate) }}（{{ currentReservation.leaseDuration }}）</strong></div>
+          <div><span>合同金额</span><strong>¥{{ money(currentReservation.totalAmount) }}</strong></div>
+          <div><span>定金</span><strong>¥{{ money(currentReservation.depositAmount) }}</strong></div>
+          <div><span>付款方式</span><strong>{{ currentReservation.paymentTerms || '—' }}</strong></div>
+          <div class="span-2"><span>广告内容</span><strong>{{ currentReservation.adContent || '—' }}</strong></div>
+          <div class="span-2"><span>特殊约定</span><strong>{{ currentReservation.specialTerms || '—' }}</strong></div>
+          <div v-if="currentReservation.cancelReason" class="span-2">
+            <span>取消原因</span><strong>{{ currentReservation.cancelReason }}</strong>
+          </div>
+        </div>
+      </section>
+
+      <section class="cw-detail-section">
+        <div class="cw-section-head">
+          <h4>合同与签署</h4>
+          <span v-if="currentContract">
+            {{ currentContract.sourceLabel }} · {{ currentContract.templateName || '线下回签' }}
+          </span>
+        </div>
+
+        <div v-if="!currentContract" class="cw-contract-empty is-compact">
+          <strong>尚未生成合同</strong>
+          <p>使用上方「下一步」选择模板生成 Word 合同，或直接上传已经线下签署的合同。</p>
+        </div>
+
+        <template v-else>
+          <div class="cw-info-grid">
+            <div><span>合同编号</span><strong>{{ currentContract.contractNo }}</strong></div>
+            <div><span>合同状态</span><strong>{{ currentContract.statusLabel }}</strong></div>
+            <div><span>来源</span><strong>{{ currentContract.sourceLabel }}</strong></div>
+            <div><span>模板</span><strong>{{ currentContract.templateName || '线下回签件' }}</strong></div>
+            <div><span>签署人</span><strong>{{ currentContract.signerName || '待签署' }}</strong></div>
+            <div><span>签署时间</span><strong>{{ currentContract.signedAt ? fmtTime(currentContract.signedAt) : '—' }}</strong></div>
+            <div v-if="currentContract.voidReason" class="span-2"><span>作废原因</span><strong>{{ currentContract.voidReason }}</strong></div>
+          </div>
+
+          <div v-if="currentContract.status === 'PENDING_SIGN'" class="cw-sign-box">
+            <div class="cw-sign-main">
+              <h5>乙方签署链接</h5>
+              <p>把链接或二维码发给乙方，乙方无需登录即可查看合同并手写签名或上传签名图片。</p>
+              <div class="cw-sign-link-row">
+                <input :value="signingUrl" readonly>
+                <button class="btn btn-primary btn-sm" type="button" @click="copySigningLink">复制链接</button>
+                <button class="btn btn-ghost btn-sm" type="button" @click="refreshSigningLink">刷新链接</button>
+              </div>
+              <div class="cw-sign-expiry">
+                链接有效期至 {{ fmtTime(currentContract.signTokenExpiresAt) }}
+                <span v-if="!signingUrl" class="cw-warn">· 当前链接已失效，请刷新</span>
+              </div>
+            </div>
+            <canvas ref="qrCanvas" class="cw-qr" width="152" height="152"></canvas>
+          </div>
+
+          <div class="cw-contract-actions">
+            <button class="btn btn-ghost" type="button" @click="previewCurrentContract">预览合同</button>
+            <button
+              class="btn btn-ghost"
+              type="button"
+              @click="downloadAdminFile(`/api/admin/contracts/${currentContract.id}/download`, currentContract.currentFileName || currentContract.contractNo + '.docx')"
+            >下载当前文件</button>
+            <button
+              v-if="canUploadSigned"
+              class="btn btn-ghost"
+              type="button"
+              @click="openUpload"
+            >上传回签件</button>
+            <button
+              v-if="['PENDING_SIGN', 'SIGNED'].includes(currentContract.status)"
+              class="btn btn-danger"
+              type="button"
+              @click="askVoid"
+            >作废合同</button>
+            <button
+              v-if="currentContract.status === 'SIGNED'"
+              class="btn btn-ghost"
+              type="button"
+              @click="completeContract"
+            >提前结束合同</button>
+          </div>
+
+          <div v-if="detailFiles.length" class="cw-file-list">
+            <h5>文件版本</h5>
+            <div v-for="f in detailFiles" :key="f.id" class="cw-file-row">
+              <span class="cw-file-type">{{ FILE_TYPE[f.fileType] || f.fileType }}</span>
+              <span class="cw-file-name">{{ f.originalName || '合同文件' }}</span>
+              <span class="cw-file-size">{{ Math.max(1, Math.round((f.fileSize || 0) / 1024)) }} KB</span>
+              <button
+                class="link-btn"
+                type="button"
+                @click="downloadAdminFile(f.downloadUrl, f.originalName)"
+              >下载</button>
+            </div>
+          </div>
+
+          <div v-if="detailEvents.length" class="cw-event-list">
+            <h5>操作记录</h5>
+            <div v-for="ev in detailEvents" :key="ev.id" class="cw-event-row">
+              <span class="cw-event-dot"></span>
+              <div>
+                <strong>{{ EVENT_ACTION[ev.action] || ev.action }}</strong>
+                <span class="cw-event-meta">{{ ev.actorType === 'TENANT' ? '乙方' : (ev.actorType === 'SYSTEM' ? '系统' : '管理员') }} · {{ fmtTime(ev.createdAt) }}</span>
+                <p v-if="ev.detail">{{ ev.detail }}</p>
+              </div>
+            </div>
+          </div>
+        </template>
+      </section>
+    </template>
+
+    <template #footer>
+      <button class="btn btn-ghost drawer-foot-left" type="button" @click="closeDetail">关闭</button>
+      <button
+        v-if="canEditReservation(currentReservation)"
+        class="btn btn-ghost"
+        type="button"
+        @click="openEdit(currentReservation)"
+      >编辑预定</button>
+      <button
+        v-if="currentReservation?.status === 'CONFIRMED'"
+        class="btn btn-danger"
+        type="button"
+        @click="askCancel(currentReservation)"
+      >取消预定</button>
+    </template>
+  </AppDrawer>
 
   <!-- 上传线下已签合同 -->
   <div v-if="uploadOpen" class="cw-overlay" @click.self="uploadOpen = false">
@@ -1480,7 +1783,7 @@ function canEditReservation(reservation) {
 .cw-overlay {
   position: fixed;
   inset: 0;
-  z-index: 1200;
+  z-index: 2000;
   background: rgba(15, 23, 42, 0.48);
   display: flex;
   align-items: flex-start;
@@ -1681,11 +1984,230 @@ function canEditReservation(reservation) {
 .cw-preview-image { display: block; max-width: 100%; margin: 0 auto; background: #fff; }
 .cw-preview-error { padding: 40px; text-align: center; color: var(--red); }
 
+/* ---------------- 流程化改版：统计 / 快捷筛选 / 步骤 / 下一步 ---------------- */
+.cw-stats-actions .cw-stat {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+.cw-stats-actions .cw-stat:hover {
+  border-color: var(--primary-border);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+.cw-stats-actions .cw-stat.is-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(26, 95, 180, 0.12);
+}
+.cw-stat-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.cw-flow-guide {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 18px;
+  background: #fff;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.cw-flow-guide-label {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.cw-flow-guide :deep(.flow-steps) { flex: 1 1 auto; }
+.cw-flow-guide-tip {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.cw-tab-count {
+  display: inline-block;
+  min-width: 18px;
+  height: 16px;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: #f1f4f8;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.cw-tab.active .cw-tab-count {
+  background: var(--primary-light);
+  color: var(--primary);
+}
+
+.cw-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--border-light);
+  background: #fbfcfd;
+}
+.cw-quick-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.cw-quick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.15s;
+}
+.cw-quick-chip:hover { border-color: var(--primary-border); color: var(--primary); }
+.cw-quick-chip.active {
+  border-color: var(--primary);
+  background: var(--primary-light);
+  color: var(--primary);
+  font-weight: 600;
+}
+.cw-quick-count {
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #f1f4f8;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.cw-quick-chip.active .cw-quick-count { background: #fff; color: var(--primary); }
+.cw-search-input {
+  margin-left: auto;
+  width: 280px;
+  max-width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: #fff;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.cw-search-input:focus { border-color: var(--primary); }
+
+.cw-res-table { min-width: 980px; }
+.cw-res-table .cw-flow-cell { min-width: 230px; }
+.cw-flow-sub { margin-top: 5px; }
+.cw-flow-terminal { color: var(--red); margin-top: 3px; }
+.cw-res-table tr.is-todo td:first-child {
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.cw-drawer-flow {
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-light);
+  margin-bottom: 16px;
+}
+.cw-flow-terminal-note {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--red);
+  text-align: center;
+}
+.cw-next-card {
+  margin-bottom: 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--primary-border);
+  border-radius: 6px;
+  background: linear-gradient(180deg, #f6faff 0%, #ffffff 100%);
+}
+.cw-next-card.is-copyLink {
+  background: linear-gradient(180deg, #fffaf1 0%, #ffffff 100%);
+  border-color: #ead8b0;
+}
+.cw-next-card.is-viewContract {
+  background: linear-gradient(180deg, #f4fbf6 0%, #ffffff 100%);
+  border-color: #cfe9d9;
+}
+.cw-next-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.cw-next-head span {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--primary);
+  letter-spacing: 0.05em;
+}
+.cw-next-card.is-copyLink .cw-next-head span { color: var(--amber); }
+.cw-next-card.is-viewContract .cw-next-head span { color: var(--green); }
+.cw-next-head strong { font-size: 15px; color: var(--text); }
+.cw-next-card > p {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+  line-height: 1.65;
+}
+.cw-next-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 11px;
+}
+.cw-next-template {
+  height: 32px;
+  min-width: 230px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.cw-contract-empty.is-compact {
+  padding: 14px 16px;
+}
+.cw-contract-empty.is-compact strong { font-size: 13px; }
+.cw-contract-empty.is-compact p { margin-bottom: 0; }
+.cw-setup-warn .link-btn { margin-left: 4px; }
+.cw-drawer-flow :deep(.flow-label) { white-space: normal; }
+
 @media (max-width: 900px) {
   .cw-head { flex-direction: column; }
   .cw-stats { grid-template-columns: repeat(2, 1fr); }
   .cw-head-actions { justify-content: flex-end; }
   .cw-tab-hint { display: none; }
+  .cw-flow-guide { display: none; }
+  .cw-quick-bar { flex-direction: column; align-items: stretch; }
+  .cw-search-input { width: 100%; margin-left: 0; }
+  .cw-next-actions { flex-direction: column; align-items: stretch; }
+  .cw-next-template { width: 100%; min-width: 0; }
   .cw-form-grid, .cw-info-grid { grid-template-columns: 1fr; }
   .cw-form-grid .span-2, .cw-info-grid .span-2 { grid-column: span 1; }
   .cw-billboard-snapshot { grid-template-columns: 1fr 1fr; }

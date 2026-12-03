@@ -10,6 +10,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api'
 import { toast } from '../utils/toast'
 import { fmtDateTime } from '../utils/format'
+import { confirm } from '../utils/confirm'
 import BillboardFormDesigner from './BillboardFormDesigner.vue'
 
 const emit = defineEmits(['unauthorized', 'fields-changed'])
@@ -457,10 +458,12 @@ async function saveModule() {
 
 async function removeModule(module) {
   if (!module) return
-  const ok = window.confirm(
-    `确认删除子模块「${module.name}」？
-仅可删除没有字段的自定义子模块，不会修改数据库表结构。`,
-  )
+  const ok = await confirm({
+    title: '删除子模块',
+    message: `确认删除子模块「${module.name}」？\n仅可删除没有字段的自定义子模块，不会修改数据库表结构。`,
+    confirmText: '删除子模块',
+    danger: true,
+  })
   if (!ok) return
   try {
     await api.dbDeleteModule(module.id)
@@ -696,14 +699,17 @@ async function saveField() {
     const nullableChanged = payload.nullable !== original.nullable
     if (nameChanged || typeChanged || lengthChanged || decimalsChanged || nullableChanged) {
       const nl = String.fromCharCode(10)
-      const ok = window.confirm(
-        '确认修改字段结构？' + nl + nl
-        + `字段名：${original.fieldName} → ${payload.fieldName}` + nl
-        + `类型：${inputTypeLabel(original.inputType)} → ${inputTypeLabel(payload.inputType)}` + nl
-        + `数据库可空：${original.nullable ? '可空' : '非空'} → ${payload.nullable ? '可空' : '非空'}` + nl + nl
-        + '保存后会执行 ALTER TABLE ... CHANGE COLUMN，已有数据会按新类型转换，'
-        + '可能丢失精度或格式。请确认已备份重要数据。',
-      )
+      const ok = await confirm({
+        title: '确认修改字段结构？',
+        message: '字段结构变更会直接执行 ALTER TABLE，请确认。' + nl + nl
+          + `字段名：${original.fieldName} → ${payload.fieldName}` + nl
+          + `类型：${inputTypeLabel(original.inputType)} → ${inputTypeLabel(payload.inputType)}` + nl
+          + `数据库可空：${original.nullable ? '可空' : '非空'} → ${payload.nullable ? '可空' : '非空'}` + nl + nl
+          + '保存后会执行 ALTER TABLE ... CHANGE COLUMN，已有数据会按新类型转换，'
+          + '可能丢失精度或格式。请确认已备份重要数据。',
+        confirmText: '修改结构',
+        danger: true,
+      })
       if (!ok) return
     }
   }
@@ -780,9 +786,12 @@ async function moveField(column, direction) {
 
 async function removeField(field) {
   if (!field?.customFieldId) return
-  const ok = window.confirm(
-    `确认删除「${field.label}」？\n将从数据库中执行 DROP COLUMN ${field.name}，该列已有数据会永久丢失！`,
-  )
+  const ok = await confirm({
+    title: '删除扩展字段',
+    message: `确认删除「${field.label}」？\n将从数据库中执行 DROP COLUMN ${field.name}，该列已有数据会永久丢失！`,
+    confirmText: '删除字段',
+    danger: true,
+  })
   if (!ok) return
   try {
     await api.dbDeleteField(field.customFieldId)
@@ -865,13 +874,16 @@ async function saveComment() {
   )
   if (structural) {
     const nl = String.fromCharCode(10)
-    const ok = window.confirm(
-      '确认修改系统字段结构？' + nl + nl
-      + `类型：${commentForm.type} → ${systemColumnTypePreview.value}` + nl
-      + `可空：${commentForm.nullableOriginal ? '可空' : '非空'} → ${commentForm.nullable ? '可空' : '非空'}` + nl + nl
-      + '保存后会执行 ALTER TABLE ... MODIFY COLUMN，已有数据按新类型转换；'
-      + '非空化时会将空值填充为默认值或类型空值。',
-    )
+    const ok = await confirm({
+      title: '确认修改系统字段结构？',
+      message: '系统字段变更会直接执行 ALTER TABLE，请确认。' + nl + nl
+        + `类型：${commentForm.type} → ${systemColumnTypePreview.value}` + nl
+        + `可空：${commentForm.nullableOriginal ? '可空' : '非空'} → ${commentForm.nullable ? '可空' : '非空'}` + nl + nl
+        + '保存后会执行 ALTER TABLE ... MODIFY COLUMN，已有数据按新类型转换；'
+        + '非空化时会将空值填充为默认值或类型空值。',
+      confirmText: '修改结构',
+      danger: true,
+    })
     if (!ok) return
   }
 
