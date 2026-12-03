@@ -64,11 +64,14 @@ public class BillboardArchiveImportService {
 
     private final FileStorageService fileStorageService;
     private final ImageClassificationService classificationService;
+    private final ImageVisionClassifier visionClassifier;
 
     public BillboardArchiveImportService(FileStorageService fileStorageService,
-                                         ImageClassificationService classificationService) {
+                                         ImageClassificationService classificationService,
+                                         ImageVisionClassifier visionClassifier) {
         this.fileStorageService = fileStorageService;
         this.classificationService = classificationService;
+        this.visionClassifier = visionClassifier;
     }
 
     /** 导入压缩包：解压、过滤、分类、落盘，返回可预览的结果。 */
@@ -92,6 +95,7 @@ public class BillboardArchiveImportService {
             List<ImportedImageVO> images = new ArrayList<>();
             List<SkippedArchiveFileVO> skipped = new ArrayList<>();
             int[] skippedCount = {0};
+            int[] visionBudget = {3};
             int totalEntries = 0;
             long totalBytes = 0;
 
@@ -148,7 +152,7 @@ public class BillboardArchiveImportService {
                     }
 
                     ImageClassificationService.Result result =
-                            classificationService.classify(baseName, bytes);
+                            classifyWithVision(baseName, bytes, visionBudget);
                     String url = fileStorageService.storeBytes(bytes, format,
                             IMPORT_SUBDIR + "/" + sessionId);
                     images.add(new ImportedImageVO(
@@ -213,6 +217,7 @@ public class BillboardArchiveImportService {
         List<ImportedImageVO> images = new ArrayList<>();
         List<SkippedArchiveFileVO> skipped = new ArrayList<>();
         int[] skippedCount = {0};
+        int[] visionBudget = {3};
         long totalBytes = 0;
         boolean success = false;
         try {
@@ -250,7 +255,8 @@ public class BillboardArchiveImportService {
                     continue;
                 }
                 String baseName = baseName(name);
-                ImageClassificationService.Result result = classificationService.classify(baseName, bytes);
+                ImageClassificationService.Result result =
+                        classifyWithVision(baseName, bytes, visionBudget);
                 String url = fileStorageService.storeBytes(bytes, format,
                         IMPORT_SUBDIR + "/" + sessionId);
                 images.add(new ImportedImageVO(url, baseName, result.category().name(),
@@ -270,6 +276,24 @@ public class BillboardArchiveImportService {
                 fileStorageService.cleanupImportSession(sessionId);
             }
         }
+    }
+
+    /**
+     * 本地规则分类；置信度偏低且本轮还有视觉模型额度时，抽样交给视觉模型复核。
+     * 视觉模型不可用 / 调用失败会自动回落到本地规则结果。
+     */
+    private ImageClassificationService.Result classifyWithVision(String filename, byte[] bytes,
+                                                                 int[] visionBudget) {
+        ImageClassificationService.Result local = classificationService.classify(filename, bytes);
+        if (visionClassifier == null || visionBudget[0] <= 0 || local.confidence() >= 0.72) {
+            return local;
+        }
+        visionBudget[0]--;
+        return visionClassifier.classify(filename, bytes)
+                .map(v -> new ImageClassificationService.Result(
+                        v.category(), v.confidence(), v.reason(),
+                        local.width(), local.height(), local.cameraInfo(), local.format()))
+                .orElse(local);
     }
 
     // ------------------- zip 读取 -------------------

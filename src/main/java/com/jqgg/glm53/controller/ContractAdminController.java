@@ -36,8 +36,11 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -194,8 +197,22 @@ public class ContractAdminController {
     @GetMapping("/contracts")
     public ApiResult<List<ContractVO>> contracts(
             @RequestParam(required = false) String status,
-            @RequestParam(required = false) String keyword) {
-        return ApiResult.ok(contractService.list(status, keyword));
+            @RequestParam(required = false) String keyword,
+            @RequestParam(required = false) @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE)
+            LocalDate expireFrom,
+            @RequestParam(required = false) @org.springframework.format.annotation.DateTimeFormat(iso = org.springframework.format.annotation.DateTimeFormat.ISO.DATE)
+            LocalDate expireTo,
+            @RequestParam(required = false) BigDecimal minAmount,
+            @RequestParam(required = false) BigDecimal maxAmount) {
+        return ApiResult.ok(contractService.list(status, keyword, expireFrom, expireTo,
+                minAmount, maxAmount));
+    }
+
+    /** 即将到期合同（默认 30 天内）。 */
+    @GetMapping("/contracts/expiring")
+    public ApiResult<List<ContractVO>> expiringContracts(
+            @RequestParam(required = false, defaultValue = "30") int days) {
+        return ApiResult.ok(contractService.expiring(days));
     }
 
     @GetMapping("/contracts/{id}")
@@ -228,6 +245,30 @@ public class ContractAdminController {
     public ResponseEntity<Resource> downloadContractFile(@PathVariable Long id,
                                                          @PathVariable Long fileId) {
         return toResponse(contractService.adminFile(id, fileId));
+    }
+
+    /** 批量下载合同当前文件（zip）。 */
+    @GetMapping("/contracts/batch-download")
+    public ResponseEntity<byte[]> batchDownload(@RequestParam String ids) {
+        List<Long> parsed;
+        try {
+            parsed = Arrays.stream(ids.split(","))
+                    .map(String::trim)
+                    .filter(s -> !s.isEmpty())
+                    .map(Long::valueOf)
+                    .distinct()
+                    .toList();
+        } catch (NumberFormatException e) {
+            throw new com.jqgg.glm53.exception.BadRequestException("合同 ID 参数格式错误");
+        }
+        byte[] zip = contractService.batchDownload(parsed);
+        ContentDisposition disposition = ContentDisposition.attachment()
+                .filename("contracts.zip", StandardCharsets.UTF_8)
+                .build();
+        return ResponseEntity.ok()
+                .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .header(HttpHeaders.CONTENT_DISPOSITION, disposition.toString())
+                .body(zip);
     }
 
     private ResponseEntity<Resource> toResponse(FileDownload file) {

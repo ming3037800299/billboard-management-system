@@ -19,6 +19,8 @@ public interface ContractTemplateRepository extends JpaRepository<ContractTempla
 
     Optional<ContractTemplate> findByIdAndEnabledTrue(Long id);
 
+    Optional<ContractTemplate> findTopByNameOrderByVersionDesc(String name);
+
     long countByEnabledTrue();
 
     long countByDefaultTemplateTrueAndEnabledTrue();

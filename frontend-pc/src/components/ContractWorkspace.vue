@@ -22,8 +22,13 @@ const reservations = ref([])
 const contracts = ref([])
 const billboards = ref([])
 const templates = ref([])
+const expiringContracts = ref([])
+const selectedContractIds = ref([])
+const batchDownloading = ref(false)
 const filters = reactive({ keyword: '', status: '' })
-const contractFilters = reactive({ keyword: '', status: '' })
+const contractFilters = reactive({
+  keyword: '', status: '', expireFrom: '', expireTo: '', minAmount: '', maxAmount: '',
+})
 
 const RES_STATUS = {
   CONFIRMED: { label: '已预定', cls: 'is-pending' },
@@ -67,6 +72,71 @@ const availableBillboards = computed(() =>
   billboards.value.filter((b) => !b.deleted && (b.status === 'AVAILABLE' || b.id === Number(form.billboardId))),
 )
 
+const allContractsSelected = computed(() =>
+  contracts.value.length > 0
+  && contracts.value.every((c) => selectedContractIds.value.includes(c.id)),
+)
+
+function toggleSelectAll(event) {
+  selectedContractIds.value = event.target.checked ? contracts.value.map((c) => c.id) : []
+}
+
+function showExpiring() {
+  const today = new Date()
+  const to = new Date()
+  to.setDate(to.getDate() + 30)
+  const iso = (d) => {
+    const p = (x) => String(x).padStart(2, '0')
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+  }
+  contractFilters.status = 'SIGNED'
+  contractFilters.expireFrom = iso(today)
+  contractFilters.expireTo = iso(to)
+  tab.value = 'contracts'
+  loadContracts()
+}
+
+async function downloadSelected() {
+  if (!selectedContractIds.value.length || batchDownloading.value) return
+  batchDownloading.value = true
+  try {
+    const ids = selectedContractIds.value.join(',')
+    const res = await fetch(`/api/admin/contracts/batch-download?ids=${encodeURIComponent(ids)}`, {
+      headers: { 'X-Admin-Token': getToken() },
+    })
+    if (!res.ok) {
+      let message = '批量下载失败'
+      try {
+        const body = await res.json()
+        message = body?.message || message
+      } catch (e) {
+        /* 非 JSON 错误 */
+      }
+      throw new Error(message)
+    }
+    const blob = await res.blob()
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = 'contracts.zip'
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast(`已打包下载 ${selectedContractIds.value.length} 份合同`)
+    selectedContractIds.value = []
+  } catch (e) {
+    toast(e.message || '批量下载失败', 'error')
+  } finally {
+    batchDownloading.value = false
+  }
+}
+
+function openVerifyPage() {
+  if (!currentContract.value?.verifyCode) return
+  window.open(`/verify/${currentContract.value.verifyCode}`, '_blank')
+}
+
 /* ---------------- 加载 ---------------- */
 
 function handleError(e, fallback) {
@@ -89,8 +159,18 @@ async function loadReservations() {
 async function loadContracts() {
   try {
     contracts.value = await api.contracts(cleanParams(contractFilters))
+    const visible = new Set(contracts.value.map((c) => c.id))
+    selectedContractIds.value = selectedContractIds.value.filter((id) => visible.has(id))
   } catch (e) {
     handleError(e, '合同列表加载失败')
+  }
+}
+
+async function loadExpiring() {
+  try {
+    expiringContracts.value = await api.expiringContracts(30)
+  } catch (e) {
+    expiringContracts.value = []
   }
 }
 
@@ -103,7 +183,7 @@ async function loadAll() {
     ])
     billboards.value = billboardList
     templates.value = templateList
-    await Promise.all([loadReservations(), loadContracts()])
+    await Promise.all([loadReservations(), loadContracts(), loadExpiring()])
   } catch (e) {
     handleError(e, '预定与合同数据加载失败')
   } finally {
@@ -115,6 +195,10 @@ function cleanParams(source) {
   const params = {}
   if (source.keyword && source.keyword.trim()) params.keyword = source.keyword.trim()
   if (source.status) params.status = source.status
+  if (source.expireFrom) params.expireFrom = source.expireFrom
+  if (source.expireTo) params.expireTo = source.expireTo
+  if (source.minAmount !== '' && source.minAmount != null) params.minAmount = source.minAmount
+  if (source.maxAmount !== '' && source.maxAmount != null) params.maxAmount = source.maxAmount
   return params
 }
 
@@ -887,21 +971,44 @@ function canEditReservation(reservation) {
 
     <!-- 合同列表 -->
     <div v-else class="cw-panel">
-      <div class="cw-filters">
+      <div v-if="expiringContracts.length" class="cw-expiry-banner">
+        <span>
+          ⏰ 30 天内到期 <strong>{{ expiringContracts.length }}</strong> 份合同：
+          <span class="cw-expiry-names">
+            {{ expiringContracts.slice(0, 3).map((c) => c.contractNo).join('、') }}
+            <template v-if="expiringContracts.length > 3"> 等</template>
+          </span>
+        </span>
+        <button class="link-btn" type="button" @click="showExpiring">筛选到期合同</button>
+      </div>
+      <div class="cw-filters cw-contract-filters">
         <input v-model="contractFilters.keyword" type="search" placeholder="搜索合同编号 / 乙方 / 广告牌">
-        <select v-model="contractFilters.status">
+        <select v-model="contractFilters.status" @change="loadContracts">
           <option value="">全部合同状态</option>
           <option value="PENDING_SIGN">待签署</option>
           <option value="SIGNED">已签署</option>
           <option value="COMPLETED">已完成</option>
           <option value="VOID">已作废</option>
         </select>
+        <input v-model="contractFilters.expireFrom" type="date" title="到期日开始" @change="loadContracts">
+        <input v-model="contractFilters.expireTo" type="date" title="到期日结束" @change="loadContracts">
+        <input v-model="contractFilters.minAmount" type="number" min="0" placeholder="金额下限" @change="loadContracts">
+        <input v-model="contractFilters.maxAmount" type="number" min="0" placeholder="金额上限" @change="loadContracts">
+        <button
+          class="btn btn-ghost btn-sm"
+          type="button"
+          :disabled="!selectedContractIds.length || batchDownloading"
+          @click="downloadSelected"
+        >{{ batchDownloading ? '打包中…' : `批量下载（${selectedContractIds.length}）` }}</button>
       </div>
 
       <div class="cw-table-wrap">
         <table class="cw-table">
           <thead>
             <tr>
+              <th class="check">
+                <input type="checkbox" :checked="allContractsSelected" title="全选当前列表" @change="toggleSelectAll">
+              </th>
               <th>合同编号</th>
               <th>广告牌</th>
               <th>乙方</th>
@@ -914,12 +1021,15 @@ function canEditReservation(reservation) {
           </thead>
           <tbody>
             <tr v-if="loading && !contracts.length">
-              <td colspan="8" class="cw-empty">正在加载…</td>
+              <td colspan="9" class="cw-empty">正在加载…</td>
             </tr>
             <tr v-else-if="!contracts.length">
-              <td colspan="8" class="cw-empty">暂无合同档案。生成合同或上传线下已签合同后会出现在这里。</td>
+              <td colspan="9" class="cw-empty">暂无合同档案。生成合同或上传线下已签合同后会出现在这里。</td>
             </tr>
             <tr v-for="c in contracts" :key="c.id" class="cw-row" @click="openContract(c.id)">
+              <td class="check" @click.stop>
+                <input v-model="selectedContractIds" type="checkbox" :value="c.id">
+              </td>
               <td>
                 <strong class="cw-code">{{ c.contractNo }}</strong>
                 <div class="cw-sub">{{ c.templateName || '线下回签' }}</div>
@@ -1180,6 +1290,18 @@ function canEditReservation(reservation) {
             <template v-else>
               <div class="cw-info-grid">
                 <div><span>合同编号</span><strong>{{ currentContract.contractNo }}</strong></div>
+                <div>
+                  <span>合同验真码</span>
+                  <strong>
+                    {{ currentContract.verifyCode || '—' }}
+                    <button
+                      v-if="currentContract.verifyCode"
+                      class="link-btn"
+                      type="button"
+                      @click="openVerifyPage"
+                    >验真页</button>
+                  </strong>
+                </div>
                 <div><span>合同状态</span><strong>{{ currentContract.statusLabel }}</strong></div>
                 <div><span>来源</span><strong>{{ currentContract.sourceLabel }}</strong></div>
                 <div><span>模板</span><strong>{{ currentContract.templateName || '线下回签件' }}</strong></div>
@@ -1413,6 +1535,26 @@ function canEditReservation(reservation) {
   background: #fbfcfd;
 }
 .cw-filters input { width: 300px; max-width: 100%; }
+.cw-contract-filters { flex-wrap: wrap; align-items: center; }
+.cw-contract-filters input[type="date"],
+.cw-contract-filters input[type="number"] { width: 140px; }
+.cw-expiry-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: #fff8e8;
+  border-bottom: 1px solid #f3dfb6;
+  color: #8a5a00;
+  font-size: 12.5px;
+}
+.cw-expiry-banner strong { color: #c2410c; }
+.cw-expiry-names { color: #9a6a1a; }
+.cw-table th.check,
+.cw-table td.check { width: 36px; padding-right: 0; text-align: center; }
+.cw-table th.check input,
+.cw-table td.check input { cursor: pointer; }
 .cw-filters input,
 .cw-filters select,
 .cw-form-grid input,

@@ -10,6 +10,7 @@ import java.time.LocalDateTime;
 public record ContractVO(
         Long id,
         String contractNo,
+        String verifyCode,
         Long reservationId,
         Long billboardId,
         String billboardCode,

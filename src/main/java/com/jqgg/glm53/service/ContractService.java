@@ -6,6 +6,7 @@ import com.jqgg.glm53.dto.ContractEventVO;
 import com.jqgg.glm53.dto.ContractFileVO;
 import com.jqgg.glm53.dto.ContractSnapshot;
 import com.jqgg.glm53.dto.ContractTemplateVO;
+import com.jqgg.glm53.dto.ContractVerifyVO;
 import com.jqgg.glm53.dto.ContractVO;
 import com.jqgg.glm53.dto.SignForm;
 import com.jqgg.glm53.dto.SignInfoVO;
@@ -37,6 +38,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
@@ -55,6 +57,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import tools.jackson.databind.ObjectMapper;
 
@@ -123,9 +127,11 @@ public class ContractService {
 
     // ------------------- 查询 -------------------
 
-    /** 合同列表。 */
+    /** 合同列表（可按状态、关键词、到期日和金额区间筛选）。 */
     @Transactional(readOnly = true)
-    public List<ContractVO> list(String status, String keyword) {
+    public List<ContractVO> list(String status, String keyword,
+                                 LocalDate expireFrom, LocalDate expireTo,
+                                 BigDecimal minAmount, BigDecimal maxAmount) {
         List<Contract> contracts = repository.findAllByOrderByIdDesc();
         Map<Long, Reservation> reservations = reservationRepository
                 .findAllById(contracts.stream().map(Contract::getReservationId).distinct().toList())
@@ -145,10 +151,69 @@ public class ContractService {
             if (!kw.isEmpty() && !matchesKeyword(contract, reservation, kw)) {
                 continue;
             }
+            if (expireFrom != null || expireTo != null) {
+                if (reservation == null || reservation.getEndDate() == null) {
+                    continue;
+                }
+                if (expireFrom != null && reservation.getEndDate().isBefore(expireFrom)) {
+                    continue;
+                }
+                if (expireTo != null && reservation.getEndDate().isAfter(expireTo)) {
+                    continue;
+                }
+            }
+            if (minAmount != null || maxAmount != null) {
+                BigDecimal amount = reservation == null ? null : reservation.getTotalAmount();
+                if (amount == null) {
+                    continue;
+                }
+                if (minAmount != null && amount.compareTo(minAmount) < 0) {
+                    continue;
+                }
+                if (maxAmount != null && amount.compareTo(maxAmount) > 0) {
+                    continue;
+                }
+            }
             result.add(toVO(contract, reservation,
                     contract.getTemplateId() == null ? null : templateNames.get(contract.getTemplateId())));
         }
         return result;
+    }
+
+    /** 即将到期提醒：已签署合同按投放结束日落在未来 N 天内。 */
+    @Transactional(readOnly = true)
+    public List<ContractVO> expiring(int days) {
+        int span = Math.max(1, Math.min(365, days));
+        LocalDate today = LocalDate.now();
+        return list("SIGNED", null, today, today.plusDays(span), null, null);
+    }
+
+    /** 公开合同验真：只返回合同要素，不暴露文件与签署令牌。 */
+    @Transactional(readOnly = true)
+    public ContractVerifyVO verify(String code) {
+        if (code == null || code.isBlank()) {
+            return new ContractVerifyVO(false, "请输入合同验真码",
+                    null, null, null, null, null, null, null, null, null, null, null, null);
+        }
+        Contract contract = repository.findByVerifyCode(code.trim().toUpperCase(Locale.ROOT)).orElse(null);
+        if (contract == null) {
+            return new ContractVerifyVO(false, "未找到该验真码对应的合同",
+                    null, null, null, null, null, null, null, null, null, null, null, null);
+        }
+        Reservation reservation = reservationRepository.findById(contract.getReservationId()).orElse(null);
+        return new ContractVerifyVO(true, "验真通过",
+                contract.getContractNo(),
+                contract.getStatus().name(),
+                contract.getStatus().label(),
+                reservation == null ? null : reservation.getBillboardName(),
+                reservation == null ? null : reservation.getBillboardCode(),
+                reservation == null ? null : reservation.getTenantName(),
+                reservation == null ? null : reservation.getStartDate(),
+                reservation == null ? null : reservation.getEndDate(),
+                reservation == null ? null : reservation.getTotalAmount(),
+                contract.getSignerName(),
+                contract.getSignedAt(),
+                contract.getUpdatedAt());
     }
 
     /** 合同详情。 */
@@ -196,6 +261,7 @@ public class ContractService {
 
         Contract contract = new Contract();
         contract.setContractNo(nextContractNo());
+        contract.setVerifyCode(newVerifyCode());
         contract.setReservationId(reservationId);
         contract.setBillboardId(reservation.getBillboardId());
         contract.setTemplateId(template.getId());
@@ -322,6 +388,7 @@ public class ContractService {
         if (contract == null) {
             contract = new Contract();
             contract.setContractNo(nextContractNo());
+            contract.setVerifyCode(newVerifyCode());
             contract.setReservationId(reservationId);
             contract.setBillboardId(reservation.getBillboardId());
             contract.setSource(ContractSource.UPLOADED);
@@ -495,6 +562,49 @@ public class ContractService {
             throw new NotFoundException("合同文件不存在");
         }
         return downloadOf(file.getFilePath(), file.getOriginalName());
+    }
+
+    /** 批量下载合同当前文件，打包为 zip（最多 50 份）。 */
+    @Transactional(readOnly = true)
+    public byte[] batchDownload(List<Long> ids) {
+        if (ids == null || ids.isEmpty()) {
+            throw new BadRequestException("请选择要下载的合同");
+        }
+        if (ids.size() > 50) {
+            throw new BadRequestException("单次最多下载 50 份合同");
+        }
+        try (ByteArrayOutputStream out = new ByteArrayOutputStream();
+             ZipOutputStream zip = new ZipOutputStream(out, java.nio.charset.StandardCharsets.UTF_8)) {
+            Set<String> usedNames = new java.util.HashSet<>();
+            for (Long id : ids) {
+                Contract contract = requireContract(id);
+                FileDownload file;
+                try {
+                    file = currentDownload(contract);
+                } catch (NotFoundException e) {
+                    continue;
+                }
+                String entryName = file.filename() == null || file.filename().isBlank()
+                        ? contract.getContractNo() + ".docx" : file.filename();
+                entryName = entryName.replace('/', '_').replace('\\', '_');
+                String base = entryName;
+                int seq = 2;
+                while (!usedNames.add(entryName)) {
+                    int dot = base.lastIndexOf('.');
+                    entryName = dot > 0
+                            ? base.substring(0, dot) + "(" + seq++ + ")" + base.substring(dot)
+                            : base + "(" + seq++ + ")";
+                }
+                zip.putNextEntry(new ZipEntry(entryName));
+                zip.write(Files.readAllBytes(file.path()));
+                zip.closeEntry();
+            }
+            zip.finish();
+            return out.toByteArray();
+        } catch (IOException e) {
+            log.error("合同批量下载打包失败", e);
+            throw new BadRequestException("合同打包失败，请稍后重试");
+        }
     }
 
     /** 结束日期已过的合同自动完成（定时任务调用）。 */
@@ -732,6 +842,7 @@ public class ContractService {
         return new ContractVO(
                 c.getId(),
                 c.getContractNo(),
+                c.getVerifyCode(),
                 c.getReservationId(),
                 c.getBillboardId(),
                 r == null ? null : r.getBillboardCode(),
@@ -846,6 +957,16 @@ public class ContractService {
         byte[] bytes = new byte[24];
         RANDOM.nextBytes(bytes);
         return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    /** 合同验真码：12 位大写字母数字，公开验真页使用。 */
+    private String newVerifyCode() {
+        byte[] bytes = new byte[9];
+        RANDOM.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+                .toUpperCase(Locale.ROOT)
+                .replace('-', 'X')
+                .replace('_', 'Y');
     }
 
     private String contractSubdir(String contractNo) {

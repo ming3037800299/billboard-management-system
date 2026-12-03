@@ -18,6 +18,12 @@ const router = createRouter({
       // 乙方签署页：公开访问，凭链接中的 token 校验合同
       component: () => import('../views/SignView.vue'),
     },
+    {
+      path: '/verify/:code',
+      name: 'verify',
+      // 公开合同验真页：凭验真码查询合同要素
+      component: () => import('../views/VerifyView.vue'),
+    },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 })

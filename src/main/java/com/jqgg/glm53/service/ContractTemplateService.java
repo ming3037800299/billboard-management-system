@@ -86,6 +86,8 @@ public class ContractTemplateService {
         try {
             ContractTemplate template = new ContractTemplate();
             template.setName(name);
+            template.setVersion(repository.findTopByNameOrderByVersionDesc(name)
+                    .map(old -> old.getVersion() + 1).orElse(1));
             template.setFilePath(filePath);
             template.setOriginalName(storage.originalName(form.getFile(), "contract-template.docx"));
             template.setPlaceholders(String.join("\n", tags));
@@ -209,6 +211,7 @@ public class ContractTemplateService {
         return new ContractTemplateVO(
                 template.getId(),
                 template.getName(),
+                template.getVersion(),
                 template.getOriginalName(),
                 template.isDefaultTemplate(),
                 template.isEnabled(),

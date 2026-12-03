@@ -694,6 +694,13 @@ watch(
 
 function onPickFiles(e) {
   const files = Array.from(e.target.files || [])
+  const allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'image/svg+xml']
+  const bad = files.find((f) => !allowed.includes(f.type) || f.size > 10 * 1024 * 1024)
+  if (bad) {
+    toast(`图片「${bad.name}」格式不支持或超过 10MB`, 'error')
+    e.target.value = ''
+    return
+  }
   files.forEach((f) => {
     newFiles.value.push(f)
     previews.value.push({ url: URL.createObjectURL(f), name: f.name })

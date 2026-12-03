@@ -229,9 +229,11 @@ bash deploy/build-local.sh
 后台新增 / 编辑广告牌时，图片区域提供两种入口：上传 `.zip` 压缩包批量导入，或直接多选图片（两者走同一套校验与分类逻辑）。
 
 - **压缩包规则**：≤100MB、最多 1000 个条目、最多导入 200 张图片、单张 ≤10MB、解压总量 ≤300MB；按文件头识别真实格式（jpg/png/gif/bmp/webp），txt/docx/pdf 等非图片自动过滤并返回原因；忽略 `__MACOSX`、隐藏文件、`Thumbs.db`；拒绝绝对路径与 `..`（防 Zip Slip），多级目录扁平化导入；Windows 中文压缩包出现乱码时自动按 GBK 重新解码。
-- **自动分类**：先按文件名关键词（宣传/海报/主视觉、实景/现场/实拍、设计/图纸/效果图等）加权，再结合宽高比（横幅偏宣传图）、大面积白底留白（偏设计图纸）、JPEG EXIF 拍摄设备/时间（偏实景照片）综合打分，返回分类、置信度与识别依据。命名不规范、缺少拍摄信息的图片置信度会偏低，可在预览中人工调整。
+- **自动分类**：先按文件名关键词（宣传/海报/主视觉、实景/现场/实拍、设计/图纸/效果图等）加权，再结合宽高比（横幅偏宣传图）、大面积白底留白（偏设计图纸）、JPEG EXIF 拍摄设备/时间（偏实景照片）综合打分，返回分类、置信度与识别依据。命名不规范、缺少拍摄信息的图片置信度会偏低；配置了云端视觉模型时，每次导入会对最多 3 张低置信度图片抽样复核，未配置或调用失败自动回落到本地规则。分类结果可在预览中人工调整。
 - **保存与展示**：导入的图片先落盘到 `uploads/imports/{会话}/` 临时目录，保存广告牌时转存到常规 `uploads/yyyyMM/` 并把封面排到 `images` 首位；分类、封面、原始文件名写入 `image_meta`。前台详情画廊显示当前图片分类与“封面”标记，卡片列表使用封面图。
-- **接口**：`POST /api/admin/billboards/images/import`（zip）、`POST /api/admin/billboards/images/classify`（多图）、`DELETE /api/admin/billboards/images/import/{sessionId}`（清理未保存的临时目录）。
+- **接口**：`POST /api/admin/billboards/images/import`（zip）、`POST /api/admin/billboards/images/classify`（多图）、`DELETE /api/admin/billboards/images/import/{sessionId}`（清理未保存的临时目录）、`POST /api/admin/billboards/{id}/images/reclassify`（已保存图片批量重新识别）。
+- **批量重新识别**：编辑广告牌时可对已保存图片重新执行规则分类，低置信度图片按额度抽样调用视觉模型；只更新分类，保留封面、顺序与原始文件名。
+- **操作说明**：[`docs/操作说明-压缩包上传与图片分类.md`](docs/操作说明-压缩包上传与图片分类.md)。
 
 ### 知识库检索策略（增强检索）
 
@@ -286,11 +288,15 @@ bash deploy/build-local.sh
 
 **文件安全**：合同、模板、甲方签章、乙方签名保存在私有目录（默认 `uploads-private/`，可用 `CONTRACT_DIR` 覆盖），不映射为 `/uploads/**` 静态资源；只能通过管理员令牌或签署令牌接口读取。签署链接默认 7 天有效（可在签约设置中调整），可随时刷新使旧链接失效；签署记录包含姓名、时间与来源 IP。
 
-**数据库升级**：已有数据库执行 `sql/contract-module.sql` 即可补齐 `contract_settings`、`contract_template`、`reservation`、`contract`、`contract_file`、`contract_event` 六张表；执行 `sql/billboard-image-meta.sql` 为 `billboard` 表补齐图片分类元信息列 `image_meta`；执行 `sql/concurrency-fixes.sql` 补齐合同号/预定号原子分配表 `sys_sequence` 与并发查询索引（三个脚本均幂等，可重复执行）。全新数据库执行 `sql/init.sql` 会自动包含这些表和列。前端需重新构建 PC 端（`frontend-pc`）并复制到 `src/main/resources/static/`。
+**数据库升级**：已有数据库执行 `sql/contract-module.sql` 即可补齐 `contract_settings`、`contract_template`、`reservation`、`contract`、`contract_file`、`contract_event` 六张表；执行 `sql/billboard-image-meta.sql` 为 `billboard` 表补齐图片分类元信息列 `image_meta`；执行 `sql/concurrency-fixes.sql` 补齐合同号/预定号原子分配表 `sys_sequence` 与并发查询索引；执行 `sql/contract-enhancements.sql` 补齐合同验真码 `verify_code` 与模板版本号 `version`（四个脚本均幂等，可重复执行）。全新数据库执行 `sql/init.sql` 会自动包含这些表和列。前端需重新构建 PC 端（`frontend-pc`）并复制到 `src/main/resources/static/`。
 
 **设计方案**：合同要素、签署流程、模板占位符、数据模型、状态流转与异常场景见 [`docs/合同签订功能设计方案.md`](docs/合同签订功能设计方案.md)。
 
-**接口概览**：后台 `/api/admin/contract-settings`、`/api/admin/contract-templates/**`、`/api/admin/reservations/**`、`/api/admin/contracts/**`；乙方公开接口 `/api/sign/{token}`、`/api/sign/{token}/file`、`/api/sign/{token}/sign`、`/api/sign/{token}/upload`。
+**操作说明**：数据库字段配置见 [`docs/操作说明-数据库字段配置.md`](docs/操作说明-数据库字段配置.md)，压缩包上传与图片分类见 [`docs/操作说明-压缩包上传与图片分类.md`](docs/操作说明-压缩包上传与图片分类.md)，上线迁移与备份恢复记录见 [`docs/上线操作记录.md`](docs/上线操作记录.md)。
+
+**合同增强**：合同档案支持按到期日区间、金额区间筛选，并对 30 天内到期的已签合同显示提醒；支持勾选多份合同批量打包下载；每份合同生成公开验真码，`/verify/{code}` 验真页可核对合同编号、状态、广告牌、租期与金额；同名模板再次上传自动递增版本号，历史版本保留。
+
+**接口概览**：后台 `/api/admin/contract-settings`、`/api/admin/contract-templates/**`、`/api/admin/reservations/**`、`/api/admin/contracts/**`（含 `/contracts/expiring`、`/contracts/batch-download`）；乙方公开接口 `/api/sign/{token}`、`/api/sign/{token}/file`、`/api/sign/{token}/sign`、`/api/sign/{token}/upload`；公开验真 `/api/contracts/verify/{code}`。
 
 > 预览版默认写入一条带「示例」字样的甲方主体与示例签章，并提供 3 条演示数据（2 条已签约、1 条待签署）。正式使用前请在「签约设置」中替换甲方信息、签章和合同模板，并按实际业务复核合同条款。
 
@@ -703,6 +709,7 @@ mvn test
 - `BillboardArchiveImportServiceTest`：多级目录、非图片过滤、Zip Slip 防护、单图大小 / 数量限制、临时目录清理
 - `BillboardImageImportApiTest`：压缩包导入 → 手动改分类 / 设封面 → 保存落库 → 前台详情与图片访问的接口级闭环
 - `SequenceServiceTest`：合同号 / 预定号原子分配（连续递增、不同名称互不影响）
+- `ImageVisionClassifierTest`：视觉模型返回值的英文枚举 / 中文标签解析与无法识别兜底
 
 前端联调验证脚本（需先启动后端，脚本会自动清理测试数据）：
 

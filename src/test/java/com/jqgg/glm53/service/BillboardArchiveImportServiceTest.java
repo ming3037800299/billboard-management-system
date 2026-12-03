@@ -100,7 +100,7 @@ class BillboardArchiveImportServiceTest {
         AppProperties props = new AppProperties();
         props.setUploadDir(tempDir.toString());
         FileStorageService storage = new FileStorageService(props);
-        return new BillboardArchiveImportService(storage, new ImageClassificationService());
+        return new BillboardArchiveImportService(storage, new ImageClassificationService(), null);
     }
 
     private record ZipItem(String name, byte[] bytes) {

@@ -39,12 +39,18 @@ public class ContractSettingsService {
         ContractSettings settings = repository.findById(SETTINGS_ID).orElseGet(this::createSampleSettings);
         // SQL 初始化脚本会先插入一条示例主体（没有签章文件）；预览时补一张示例签章。
         // 一旦甲方名称被替换，就不再自动生成，避免覆盖真实配置。
-        if (settings.getSealPath() == null
-                && settings.getPartyAName() != null
-                && settings.getPartyAName().contains("示例")
-                && !storage.exists(SAMPLE_SEAL_PATH)) {
-            settings.setSealPath(storage.storeBytesAt(
-                    ContractImageFactory.sampleSeal(settings.getPartyAName()), "seals", "sample-seal.png"));
+        boolean sampleParty = settings.getPartyAName() != null
+                && settings.getPartyAName().contains("示例");
+        boolean sealUsable = settings.getSealPath() != null
+                && storage.exists(settings.getSealPath());
+        if (sampleParty && !sealUsable) {
+            // 合同目录里可能已有示例签章文件（数据库重建 / 卷保留），优先复用，
+            // 避免数据库 seal_path 为空但文件存在时误判为“未配置签章”。
+            String sealPath = storage.exists(SAMPLE_SEAL_PATH)
+                    ? SAMPLE_SEAL_PATH
+                    : storage.storeBytesAt(
+                            ContractImageFactory.sampleSeal(settings.getPartyAName()), "seals", "sample-seal.png");
+            settings.setSealPath(sealPath);
             settings.setUpdatedAt(LocalDateTime.now());
             settings = repository.save(settings);
         }

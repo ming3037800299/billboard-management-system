@@ -310,7 +310,7 @@ sudo systemctl reload caddy
 | 忘记后台密码 | 修改 `deploy/.env` 的 `ADMIN_PASSWORD`，然后 `docker compose up -d --force-recreate app` |
 | 端口被占用 | 修改 `.env` 的 `HTTP_PORT`，`docker compose up -d app`，并同步安全组 |
 | MySQL 初始化脚本没有执行 | 只有数据卷为空时才会执行 `sql/init.sql`；不要在有数据时删除数据卷 |
-| 需要升级数据库结构 | 先备份，再按 README 执行 `sql/db-maintenance.sql`、`sql/contract-module.sql`、`sql/billboard-image-meta.sql`、`sql/concurrency-fixes.sql`（均幂等） |
+| 需要升级数据库结构 | 先备份，再按 README 执行 `sql/db-maintenance.sql`、`sql/contract-module.sql`、`sql/billboard-image-meta.sql`、`sql/concurrency-fixes.sql`、`sql/contract-enhancements.sql`（均幂等） |
 
 ## 7. 配置项说明
 

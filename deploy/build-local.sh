@@ -70,7 +70,8 @@ cp "${SCRIPT_DIR}/Dockerfile" "${SCRIPT_DIR}/.dockerignore" "${SCRIPT_DIR}/docke
 cp "${SCRIPT_DIR}/mysql/02-secure-local-user.sh" "${STAGE}/deploy/mysql/"
 
 cp "${ROOT}/sql/init.sql" "${ROOT}/sql/db-maintenance.sql" "${ROOT}/sql/contract-module.sql" \
-   "${ROOT}/sql/billboard-image-meta.sql" "${ROOT}/sql/concurrency-fixes.sql" "${STAGE}/sql/"
+   "${ROOT}/sql/billboard-image-meta.sql" "${ROOT}/sql/concurrency-fixes.sql" \
+   "${ROOT}/sql/contract-enhancements.sql" "${STAGE}/sql/"
 cp "${ROOT}/rag-service/Dockerfile" "${ROOT}/rag-service/.dockerignore" \
    "${ROOT}/rag-service/embed_server.py" "${ROOT}/rag-service/requirements.txt" \
    "${STAGE}/rag-service/"

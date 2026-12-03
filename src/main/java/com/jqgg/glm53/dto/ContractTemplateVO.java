@@ -9,6 +9,7 @@ import java.util.List;
 public record ContractTemplateVO(
         Long id,
         String name,
+        int version,
         String originalName,
         boolean defaultTemplate,
         boolean enabled,

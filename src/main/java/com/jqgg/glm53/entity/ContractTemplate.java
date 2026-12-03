@@ -26,6 +26,10 @@ public class ContractTemplate {
     @Column(nullable = false, length = 200)
     private String name;
 
+    /** 同名模板版本号（新上传递增） */
+    @Column(nullable = false)
+    private int version = 1;
+
     /** 模板文件（私有目录相对路径） */
     @Column(name = "file_path", nullable = false, length = 500)
     private String filePath;
@@ -76,6 +80,14 @@ public class ContractTemplate {
 
     public void setName(String name) {
         this.name = name;
+    }
+
+    public int getVersion() {
+        return version;
+    }
+
+    public void setVersion(int version) {
+        this.version = version;
     }
 
     public String getFilePath() {

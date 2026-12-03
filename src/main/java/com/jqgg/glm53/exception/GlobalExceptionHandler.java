@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.http.converter.HttpMessageNotWritableException;
 import org.springframework.web.HttpMediaTypeNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
@@ -66,7 +67,18 @@ public class GlobalExceptionHandler {
     /** 上传文件过大 / multipart 异常 → 400 */
     @ExceptionHandler({MaxUploadSizeExceededException.class, MultipartException.class})
     public ResponseEntity<ApiResult<Void>> handleUpload(Exception e) {
-        return ResponseEntity.badRequest().body(ApiResult.error("文件上传失败：单个文件最大 20MB，单次最多 80MB"));
+        return ResponseEntity.badRequest().body(ApiResult.error(
+                "文件上传失败：压缩包最大 100MB，单次请求最大 160MB，单张图片最大 10MB"));
+    }
+
+    /**
+     * 响应写出失败（通常是浏览器刷新 / 关闭页面导致客户端连接已断开）。
+     * 此时不能再按 JSON 写响应体，记录调试日志并结束即可，避免误报为 500 ERROR。
+     */
+    @ExceptionHandler(HttpMessageNotWritableException.class)
+    public ResponseEntity<Void> handleNotWritable(HttpMessageNotWritableException e) {
+        log.debug("响应写出失败（客户端可能已断开）：{}", e.getMessage());
+        return ResponseEntity.noContent().build();
     }
 
     /** 请求 Content-Type 不受支持（如 multipart 接口收到表单编码）→ 415 */

@@ -39,8 +39,9 @@ rag-service/model/
 rag-service/model-small/
 rag-service/__pycache__/
 
-# 本地私有配置（含密钥，不入库）
-config/
+# 本地私有配置（含密钥，不入库；只忽略项目根目录的 config/，
+# 避免误伤 src/main/java/com/jqgg/glm53/config/ 下的 Java 配置类）
+/config/
 application-local.yml
 application-*.secret.yml
 *.pem

@@ -161,6 +161,27 @@ public class FileStorageService {
         return adopted;
     }
 
+    /**
+     * 读取站内上传图片的字节内容（仅 /uploads/**）；不存在或非上传路径返回 null。
+     * 用于已保存广告牌的图片重新识别。
+     */
+    public byte[] readUrl(String url) {
+        if (url == null || !url.startsWith(URL_PREFIX)) {
+            return null;
+        }
+        Path root = Path.of(appProperties.getUploadDir()).toAbsolutePath().normalize();
+        Path source = root.resolve(url.substring(URL_PREFIX.length())).normalize();
+        if (!source.startsWith(root) || !Files.isRegularFile(source)) {
+            return null;
+        }
+        try {
+            return Files.readAllBytes(source);
+        } catch (IOException e) {
+            log.warn("读取上传图片失败：{}", source, e);
+            return null;
+        }
+    }
+
     /** 删除一次导入会话的临时目录（仅允许 uploads/imports 下的 32 位十六进制目录）。 */
     public void cleanupImportSession(String sessionId) {
         if (sessionId == null || !sessionId.matches("^[a-f0-9]{32}$")) {

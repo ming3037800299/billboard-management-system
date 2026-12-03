@@ -30,6 +30,10 @@ public class Contract {
     @Column(name = "contract_no", nullable = false, unique = true, length = 40)
     private String contractNo;
 
+    /** 公开验真码（合同防伪，验真页使用） */
+    @Column(name = "verify_code", unique = true, length = 32)
+    private String verifyCode;
+
     /** 关联预定ID */
     @Column(name = "reservation_id", nullable = false)
     private Long reservationId;
@@ -134,6 +138,14 @@ public class Contract {
 
     public void setContractNo(String contractNo) {
         this.contractNo = contractNo;
+    }
+
+    public String getVerifyCode() {
+        return verifyCode;
+    }
+
+    public void setVerifyCode(String verifyCode) {
+        this.verifyCode = verifyCode;
     }
 
     public Long getReservationId() {

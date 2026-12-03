@@ -206,6 +206,9 @@ export const api = {
   adminUpdate: (id, formData) => http.put(`/api/admin/billboards/${id}`, formData, { headers: authHeader() }),
   adminDelete: (id) => http.delete(`/api/admin/billboards/${id}`, { headers: authHeader() }),
   adminRestore: (id) => http.post(`/api/admin/billboards/${id}/restore`, null, { headers: authHeader() }),
+  // 已保存广告牌的图片批量重新识别
+  adminReclassifyImages: (id) =>
+    http.post(`/api/admin/billboards/${id}/images/reclassify`, null, { headers: authHeader(), timeout: 180000 }),
   // 压缩包批量导入 / 多图自动分类（上传后仅暂存，保存广告牌时才转存）
   adminImportArchive: (formData) =>
     http.post('/api/admin/billboards/images/import', formData, { headers: authHeader(), timeout: 180000 }),
@@ -290,6 +293,9 @@ export const api = {
     http.post(`/api/admin/reservations/${reservationId}/signed-contract`, formData,
       { headers: authHeader(), timeout: 120000 }),
   contracts: (params) => http.get('/api/admin/contracts', { params, headers: authHeader() }),
+  expiringContracts: (days = 30) =>
+    http.get('/api/admin/contracts/expiring', { params: { days }, headers: authHeader() }),
+  contractVerify: (code) => http.get(`/api/contracts/verify/${encodeURIComponent(code)}`),
   contract: (id) => http.get(`/api/admin/contracts/${id}`, { headers: authHeader() }),
   refreshContractLink: (id) =>
     http.post(`/api/admin/contracts/${id}/refresh-link`, null, { headers: authHeader() }),

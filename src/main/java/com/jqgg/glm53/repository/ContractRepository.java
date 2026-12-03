@@ -69,6 +69,8 @@ public interface ContractRepository extends JpaRepository<Contract, Long> {
 
     Optional<Contract> findBySignToken(String signToken);
 
+    Optional<Contract> findByVerifyCode(String verifyCode);
+
     /** 签署 / 上传回签件时锁定合同行，防止并发双签互相覆盖。 */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select c from Contract c where c.signToken = :token")

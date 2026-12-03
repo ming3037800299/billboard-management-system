@@ -14,6 +14,7 @@ import com.jqgg.glm53.service.AdminTokenService;
 import com.jqgg.glm53.service.BillboardArchiveImportService;
 import com.jqgg.glm53.service.BillboardFieldService;
 import com.jqgg.glm53.service.BillboardImageMetaService;
+import com.jqgg.glm53.service.BillboardImageOpsService;
 import com.jqgg.glm53.service.BillboardService;
 import com.jqgg.glm53.service.FileStorageService;
 import com.jqgg.glm53.service.KnowledgeService;
@@ -69,6 +70,7 @@ public class AdminController {
     private final BillboardFieldService billboardFieldService;
     private final FileStorageService fileStorageService;
     private final BillboardImageMetaService imageMetaService;
+    private final BillboardImageOpsService imageOpsService;
     private final BillboardArchiveImportService archiveImportService;
     private final AdminTokenService adminTokenService;
     private final KnowledgeService knowledgeService;
@@ -78,6 +80,7 @@ public class AdminController {
                            BillboardFieldService billboardFieldService,
                            FileStorageService fileStorageService,
                            BillboardImageMetaService imageMetaService,
+                           BillboardImageOpsService imageOpsService,
                            BillboardArchiveImportService archiveImportService,
                            AdminTokenService adminTokenService,
                            KnowledgeService knowledgeService,
@@ -86,6 +89,7 @@ public class AdminController {
         this.billboardFieldService = billboardFieldService;
         this.fileStorageService = fileStorageService;
         this.imageMetaService = imageMetaService;
+        this.imageOpsService = imageOpsService;
         this.archiveImportService = archiveImportService;
         this.adminTokenService = adminTokenService;
         this.knowledgeService = knowledgeService;
@@ -181,6 +185,12 @@ public class AdminController {
     public ApiResult<Void> cleanupImport(@PathVariable String sessionId) {
         archiveImportService.cleanup(sessionId);
         return ApiResult.ok();
+    }
+
+    /** 对已保存广告牌的图片批量重新识别分类。 */
+    @PostMapping("/billboards/{id}/images/reclassify")
+    public ApiResult<BillboardVO> reclassifyImages(@PathVariable Long id) {
+        return ApiResult.ok(imageOpsService.reclassify(id));
     }
 
     /** 合并保留图 / 新上传图，并把压缩包临时目录中的图片转存到常规年月目录。 */

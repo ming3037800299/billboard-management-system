@@ -472,6 +472,7 @@ ON DUPLICATE KEY UPDATE id = id;
 CREATE TABLE IF NOT EXISTS contract_template (
     id            BIGINT       NOT NULL AUTO_INCREMENT        COMMENT '主键ID',
     name          VARCHAR(200) NOT NULL                       COMMENT '模板名称',
+    version       INT          NOT NULL DEFAULT 1             COMMENT '同名模板版本号（新上传递增）',
     file_path     VARCHAR(500) NOT NULL                       COMMENT '模板文件（私有目录相对路径）',
     original_name VARCHAR(255) DEFAULT NULL                   COMMENT '上传时的原始文件名',
     placeholders  TEXT                                        COMMENT '识别到的占位符（换行分隔）',
@@ -535,6 +536,7 @@ CREATE TABLE IF NOT EXISTS reservation (
 CREATE TABLE IF NOT EXISTS contract (
     id                    BIGINT        NOT NULL AUTO_INCREMENT       COMMENT '主键ID',
     contract_no           VARCHAR(40)   NOT NULL                      COMMENT '合同编号（HT-YYYYMMDD-序号）',
+    verify_code           VARCHAR(32)   DEFAULT NULL                  COMMENT '合同验真码（公开验真页使用）',
     reservation_id        BIGINT        NOT NULL                      COMMENT '关联预定ID',
     billboard_id          BIGINT        NOT NULL                      COMMENT '广告牌ID',
     template_id           BIGINT        DEFAULT NULL                  COMMENT '生成时使用的模板ID',
@@ -557,6 +559,7 @@ CREATE TABLE IF NOT EXISTS contract (
     updated_at            DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_contract_no (contract_no),
+    UNIQUE KEY uk_contract_verify (verify_code),
     UNIQUE KEY uk_contract_token (sign_token),
     KEY idx_contract_reservation (reservation_id),
     KEY idx_contract_status (status),

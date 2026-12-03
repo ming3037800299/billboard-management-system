@@ -352,6 +352,7 @@ const commonFields = [
               <div class="template-main">
                 <div class="template-title">
                   <strong>{{ t.name }}</strong>
+                  <span class="template-badge version">v{{ t.version }}</span>
                   <span v-if="t.defaultTemplate" class="template-badge">默认</span>
                   <span v-if="!t.enabled" class="template-badge off">已停用</span>
                 </div>

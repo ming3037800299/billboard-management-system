@@ -671,6 +671,7 @@ const form = reactive(emptyForm())
 /** 统一图片列表：已有图片、压缩包导入、手动选择都进入这里（url 已由后端暂存） */
 const imageItems = ref([])
 const importingImages = ref(false)
+const reclassifying = ref(false)
 const importSummary = ref(null)
 const showSkipped = ref(false)
 /** 本次表单中尚未保存的导入会话，取消 / 切换表单时清理临时文件 */
@@ -850,6 +851,35 @@ function cleanupPendingImports() {
   sessions.forEach((id) => {
     api.adminCleanupImport(id).catch(() => {})
   })
+}
+
+/** 对已保存广告牌的图片批量重新识别分类。 */
+async function reclassifyImages() {
+  if (!form.id || reclassifying.value) return
+  reclassifying.value = true
+  try {
+    const saved = await api.adminReclassifyImages(form.id)
+    imageItems.value = (saved.imageMeta || []).map((m) => ({
+      url: m.url,
+      name: m.name || '',
+      category: IMAGE_CATEGORIES.some((c) => c.value === m.category) ? m.category : 'REAL_PHOTO',
+      cover: !!m.cover,
+      confidence: null,
+      reason: '',
+      width: 0,
+      height: 0,
+    }))
+    if (imageItems.value.length && !imageItems.value.some((i) => i.cover)) {
+      imageItems.value[0].cover = true
+    }
+    importSummary.value = null
+    showSkipped.value = false
+    toast(`已重新识别 ${imageItems.value.length} 张图片，保存后生效`)
+  } catch (err) {
+    handleError(err, '图片重新识别失败')
+  } finally {
+    reclassifying.value = false
+  }
 }
 
 /* 表单操作 ---------------- */
@@ -1601,7 +1631,15 @@ watch(logged, (v) => {
                 <input type="file" accept="image/*" multiple :disabled="importingImages" @change="onPickFiles">
                 选择图片（可多选）
               </label>
+              <button
+                v-if="editing"
+                class="btn btn-ghost"
+                type="button"
+                :disabled="reclassifying || importingImages || !imageItems.length"
+                @click="reclassifyImages"
+              >{{ reclassifying ? '识别中…' : '批量重新识别' }}</button>
               <span v-if="importingImages" class="img-importing">正在校验并识别图片…</span>
+              <span v-else-if="reclassifying" class="img-importing">正在重新识别已保存图片…</span>
               <span v-else class="img-import-hint">jpg / png / gif / bmp / webp；单张 ≤ 10MB，压缩包 ≤ 100MB</span>
             </div>
 
