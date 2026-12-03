@@ -28,8 +28,8 @@ const priceText = computed(() =>
 </script>
 
 <template>
-  <article class="bb-card">
-    <div class="bb-card-cover" title="查看详情" @click="emit('detail', item)">
+  <article class="bb-card" @click="emit('detail', item)">
+    <div class="bb-card-cover" title="查看详情">
       <img v-if="cover" :src="cover" :alt="item.name" loading="lazy">
       <div v-else class="cover-empty">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -41,7 +41,7 @@ const priceText = computed(() =>
       <span class="badge" :class="st.cls">{{ st.label }}</span>
     </div>
     <div class="bb-card-body">
-      <div class="bb-card-title" @click="emit('detail', item)">{{ item.name }}</div>
+      <div class="bb-card-title">{{ item.name }}</div>
       <div class="bb-card-road" :title="(item.road || '') + ' ' + (item.section || '')">
         <span class="bb-meta-label">路段</span>
         <span class="bb-meta-value">{{ item.road || '未知路段' }}<template v-if="item.section"> · {{ item.section }}</template></span>
@@ -56,12 +56,27 @@ const priceText = computed(() =>
         <span class="price-unit">{{ item.priceUnit || '' }}</span>
       </div>
     </div>
-    <div class="bb-card-actions">
+    <div class="bb-card-actions" @click.stop>
       <button class="btn btn-primary" type="button" @click="emit('detail', item)">查看详情</button>
       <button
-        class="btn btn-ghost" type="button" title="在地图中定位"
+        class="btn btn-ghost bb-card-map-btn" type="button" title="在地图中定位"
         :disabled="!hasCoord" @click="emit('locate', item)"
-      >地图定位</button>
+      >
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 21s7-6.1 7-11a7 7 0 1 0-14 0c0 4.9 7 11 7 11z" />
+          <circle cx="12" cy="10" r="2.4" />
+        </svg>
+        地图
+      </button>
     </div>
   </article>
 </template>
+
+<style scoped>
+.bb-card { cursor: pointer; }
+.bb-card-map-btn {
+  flex: 0 0 auto !important;
+  padding: 0 10px;
+}
+.bb-card-map-btn svg { width: 14px; height: 14px; }
+</style>

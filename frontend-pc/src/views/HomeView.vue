@@ -10,11 +10,10 @@
  *   - 左侧 dock "管理入口"：密码验证通过后跳转后台工作台
  */
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { api, getSiteConfig, getToken } from '../api'
-import { fmtPrice, statusInfo } from '../utils/format'
 import { toast } from '../utils/toast'
 import BillboardCard from '../components/BillboardCard.vue'
 import TMapMap from '../components/TMapMap.vue'
@@ -23,11 +22,14 @@ import AdminLoginModal from '../components/AdminLoginModal.vue'
 import QaSourceList from '../components/QaSourceList.vue'
 
 const router = useRouter()
+const route = useRoute()
 
 const siteName = ref('公路广告牌租赁定位平台')
 const mapAk = ref('')
 const cfgReady = ref(false)
 const items = ref([])
+/** 全量广告牌（不受筛选影响），用于统计卡片与状态快捷标签的数量 */
+const overviewItems = ref([])
 /** 选中公路时，该公路全部广告牌（不受其它筛选影响，用于地图整体分布展示） */
 const roadItems = ref([])
 const roads = ref([])
@@ -36,7 +38,7 @@ const lastSync = ref(null)
 
 /** 当前视图：list=广告牌列表，map=地图定位，qa=智能选牌 */
 const view = ref('list')
-/** 手机端筛选底部弹层 */
+/** 手机端高级筛选展开状态（公路 / 价格 / 排序） */
 const mobileFiltersOpen = ref(false)
 
 const filters = reactive({
@@ -57,13 +59,46 @@ const mapRef = ref(null)
 
 /* ---------------- 概览统计 ---------------- */
 
+/** 统计与状态数量使用全量数据，避免筛选后数字跳动、看不懂。 */
+const statsSource = computed(() =>
+  overviewItems.value.length ? overviewItems.value : items.value,
+)
+const totalCount = computed(() => statsSource.value.length)
 const availableCount = computed(
-  () => items.value.filter((it) => it.status === 'AVAILABLE').length,
+  () => statsSource.value.filter((it) => it.status === 'AVAILABLE').length,
+)
+const reservedCount = computed(
+  () => statsSource.value.filter((it) => it.status === 'RESERVED').length,
 )
 const rentedCount = computed(
-  () => items.value.filter((it) => it.status === 'RENTED').length,
+  () => statsSource.value.filter((it) => it.status === 'RENTED').length,
+)
+const pausedCount = computed(
+  () => statsSource.value.filter((it) => it.status === 'PAUSED').length,
 )
 const roadCount = computed(() => roads.value.length)
+
+/** 状态快捷标签：一处点击即可按租赁状态筛选。 */
+const STATUS_TABS = [
+  { value: '', label: '全部', dot: 'all' },
+  { value: 'AVAILABLE', label: '可租赁', dot: 'green' },
+  { value: 'RESERVED', label: '已预定', dot: 'amber' },
+  { value: 'RENTED', label: '已租赁', dot: 'red' },
+  { value: 'PAUSED', label: '暂停出租', dot: 'gray' },
+]
+
+function statusCount(value) {
+  if (!value) return totalCount.value
+  if (value === 'AVAILABLE') return availableCount.value
+  if (value === 'RESERVED') return reservedCount.value
+  if (value === 'RENTED') return rentedCount.value
+  if (value === 'PAUSED') return pausedCount.value
+  return 0
+}
+
+function setStatus(value) {
+  filters.status = filters.status === value ? '' : value
+}
 
 const activeFilterCount = computed(() => {
   let count = 0
@@ -74,6 +109,32 @@ const activeFilterCount = computed(() => {
   if (filters.keyword.trim()) count += 1
   return count
 })
+
+/** 已选条件标签：把“当前筛选了什么”直观展示出来，并可逐项移除。 */
+const activeFilterChips = computed(() => {
+  const chips = []
+  if (filters.road) chips.push({ key: 'road', label: '公路：' + filters.road })
+  if (filters.status) {
+    const status = STATUS_TABS.find((tab) => tab.value === filters.status)
+    chips.push({ key: 'status', label: '状态：' + (status?.label || filters.status) })
+  }
+  if (filters.minPrice !== '' || filters.maxPrice !== '') {
+    const min = filters.minPrice === '' ? '不限' : '¥' + filters.minPrice
+    const max = filters.maxPrice === '' ? '不限' : '¥' + filters.maxPrice
+    chips.push({ key: 'price', label: `价格：${min} - ${max}` })
+  }
+  if (filters.keyword.trim()) chips.push({ key: 'keyword', label: '关键词：' + filters.keyword.trim() })
+  return chips
+})
+
+function removeFilter(key) {
+  if (key === 'road') filters.road = ''
+  else if (key === 'status') filters.status = ''
+  else if (key === 'price') {
+    filters.minPrice = ''
+    filters.maxPrice = ''
+  } else if (key === 'keyword') filters.keyword = ''
+}
 
 /** 地图数据源：选中公路时展示该公路全部广告牌，否则展示当前筛选结果。 */
 const mapMarkers = computed(() => {
@@ -520,6 +581,8 @@ async function load(silent = false) {
     items.value = data
     lastSync.value = new Date()
     loadRoads()
+    // 统计与状态数量使用全量数据；轮询时顺带刷新，筛选时不重复请求
+    if (!silent || !overviewItems.value.length) loadOverview()
     // 用户主动改筛选条件 → 地图重新全览；15 秒轮询走 silent 分支，
     // 不碰地图，保留用户当前的缩放、平移与已打开的信息窗
     if (!silent) fitMap()
@@ -527,6 +590,15 @@ async function load(silent = false) {
     if (!silent && seq === loadSeq) toast(e.message || '广告牌数据加载失败', 'error')
   } finally {
     if (!silent && seq === loadSeq) loading.value = false
+  }
+}
+
+/** 全量统计（不受当前筛选影响）：状态快捷标签、统计卡片的数据源。 */
+async function loadOverview() {
+  try {
+    overviewItems.value = await api.listBillboards({ sort: 'newest' })
+  } catch (e) {
+    // 概览失败不影响列表浏览，保留上一次统计结果
   }
 }
 
@@ -610,7 +682,12 @@ onMounted(async () => {
 
   await loadQaModels()
   await loadQaSuggestionPrompts()
-  await Promise.all([load(), loadCustomFields()])
+  await Promise.all([load(), loadCustomFields(), loadOverview()])
+  // 后台「前台查看」通过 ?billboard=ID 打开指定广告牌详情
+  const queryId = Number(route.query.billboard)
+  if (Number.isFinite(queryId) && queryId > 0) {
+    await openDetailById(queryId)
+  }
   pollTimer = setInterval(() => {
     if (!document.hidden) load(true)
   }, 15000)
@@ -702,6 +779,20 @@ async function locate(item) {
 function locateFromModal(item) {
   detail.value = null
   locate(item)
+}
+
+/**
+ * 详情页闭环：把当前广告牌交给智能选牌，一键生成针对该点位的投放建议。
+ * 自动带入编号、名称与筛选条件，用户无需重新描述需求。
+ */
+async function consultBillboard(item) {
+  detail.value = null
+  view.value = 'qa'
+  qaQuestion.value = `请介绍编号 ${item.code} 的广告牌「${item.name}」` +
+    `（${item.road || '未填写公路'} ${item.section || ''}，当前${item.statusLabel || '状态未知'}），` +
+    '结合价格和位置给出投放建议。'
+  await nextTick()
+  askKnowledge()
 }
 
 /**
@@ -836,19 +927,58 @@ function goAdmin() {
             <h1 class="page-title">{{ pageTitle }}</h1>
             <p class="page-desc">{{ pageDesc }}</p>
           </div>
+          <div class="page-head-actions">
+            <div class="view-switch" role="tablist" aria-label="切换展示方式">
+              <button
+                class="view-switch-btn"
+                :class="{ active: view === 'list' }"
+                type="button"
+                role="tab"
+                :aria-selected="view === 'list'"
+                @click="view = 'list'"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="7" height="7" rx="1" />
+                  <rect x="14" y="4" width="7" height="7" rx="1" />
+                  <rect x="3" y="13" width="7" height="7" rx="1" />
+                  <rect x="14" y="13" width="7" height="7" rx="1" />
+                </svg>
+                列表
+              </button>
+              <button
+                class="view-switch-btn"
+                :class="{ active: view === 'map' }"
+                type="button"
+                role="tab"
+                :aria-selected="view === 'map'"
+                @click="view = 'map'"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 21s7-6.1 7-11a7 7 0 1 0-14 0c0 4.9 7 11 7 11z" />
+                  <circle cx="12" cy="10" r="2.4" />
+                </svg>
+                地图
+              </button>
+            </div>
+          </div>
         </div>
 
       <!-- 手机端概览条 -->
       <div v-if="view !== 'qa'" class="mobile-summary">
-        <span><b>{{ items.length }}</b> 块广告牌</span>
+        <span><b>{{ totalCount }}</b> 块广告牌</span>
         <span><b>{{ availableCount }}</b> 可租</span>
         <span><b>{{ rentedCount }}</b> 已租</span>
         <span><b>{{ roadCount }}</b> 条公路</span>
       </div>
 
-      <!-- 数据概览 -->
-      <section v-if="view !== 'qa'" class="stats">
-        <div class="stat-card">
+      <!-- 数据概览：点击卡片直接按状态筛选 -->
+      <section v-if="view !== 'qa'" class="stats stats-actions">
+        <button
+          class="stat-card"
+          :class="{ 'is-active': !filters.status }"
+          type="button"
+          @click="setStatus('')"
+        >
           <div class="stat-icon stat-icon-blue" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <rect x="3" y="4" width="18" height="11" rx="1" />
@@ -856,11 +986,17 @@ function goAdmin() {
             </svg>
           </div>
           <div class="stat-info">
-            <div class="stat-num">{{ items.length }}</div>
-            <div class="stat-label">当前列表广告牌</div>
+            <div class="stat-num">{{ totalCount }}</div>
+            <div class="stat-label">全部广告牌</div>
           </div>
-        </div>
-        <div class="stat-card">
+          <span class="stat-card-hint">查看全部</span>
+        </button>
+        <button
+          class="stat-card"
+          :class="{ 'is-active': filters.status === 'AVAILABLE' }"
+          type="button"
+          @click="setStatus('AVAILABLE')"
+        >
           <div class="stat-icon stat-icon-green" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="12" cy="12" r="8" />
@@ -871,8 +1007,32 @@ function goAdmin() {
             <div class="stat-num">{{ availableCount }}</div>
             <div class="stat-label">可租赁</div>
           </div>
-        </div>
-        <div class="stat-card">
+          <span class="stat-card-hint">只看可租</span>
+        </button>
+        <button
+          class="stat-card"
+          :class="{ 'is-active': filters.status === 'RESERVED' }"
+          type="button"
+          @click="setStatus('RESERVED')"
+        >
+          <div class="stat-icon stat-icon-amber" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 4h10a1 1 0 0 1 1 1v15l-6-2.6L6 20V5a1 1 0 0 1 1-1z" />
+              <path d="M9.5 9h5" />
+            </svg>
+          </div>
+          <div class="stat-info">
+            <div class="stat-num">{{ reservedCount }}</div>
+            <div class="stat-label">已预定</div>
+          </div>
+          <span class="stat-card-hint">查看锁定中</span>
+        </button>
+        <button
+          class="stat-card"
+          :class="{ 'is-active': filters.status === 'RENTED' }"
+          type="button"
+          @click="setStatus('RENTED')"
+        >
           <div class="stat-icon stat-icon-red" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
               <path d="M7 4h10a1 1 0 0 1 1 1v15l-6-3-6 3V5a1 1 0 0 1 1-1z" />
@@ -882,106 +1042,137 @@ function goAdmin() {
             <div class="stat-num">{{ rentedCount }}</div>
             <div class="stat-label">已租赁</div>
           </div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-icon stat-icon-amber" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 20L10 4M20 20L14 4M12 6v3M12 12v3M12 18v2" />
-            </svg>
-          </div>
-          <div class="stat-info">
-            <div class="stat-num">{{ roadCount }}</div>
-            <div class="stat-label">覆盖公路数</div>
-          </div>
-        </div>
+          <span class="stat-card-hint">查看在租</span>
+        </button>
       </section>
 
-      <!-- 手机筛选弹层遮罩 -->
-      <div
-        v-if="mobileFiltersOpen"
-        class="mobile-sheet-backdrop"
-        aria-hidden="true"
-        @click="mobileFiltersOpen = false"
-      ></div>
-
-      <!-- 筛选栏：桌面常驻，手机端变为底部弹层 -->
+      <!-- 筛选栏：状态快捷标签 + 搜索；公路 / 价格 / 排序在高级筛选里 -->
       <section
         v-if="view !== 'qa'"
-        class="filters panel"
-        :class="{ 'filters-open': mobileFiltersOpen }"
+        class="filter-bar"
+        :class="{ 'advanced-open': mobileFiltersOpen }"
       >
-        <div class="panel-head">
-          <div class="panel-title">查询条件</div>
-          <div class="panel-head-actions">
-            <span class="auto-query-tip">条件变更后自动查询</span>
-            <button class="btn btn-ghost btn-sm" type="button" @click="resetFilters">重置筛选</button>
+        <div class="filter-bar-row">
+          <div class="status-chips" role="group" aria-label="按租赁状态筛选">
             <button
-              class="mobile-sheet-close"
+              v-for="tab in STATUS_TABS"
+              :key="tab.value || 'all'"
+              class="status-chip"
+              :class="['status-chip-' + tab.dot, { active: filters.status === tab.value }]"
               type="button"
-              aria-label="关闭筛选"
-              @click="mobileFiltersOpen = false"
+              :aria-pressed="filters.status === tab.value"
+              @click="setStatus(tab.value)"
+            >
+              <span class="status-chip-dot" aria-hidden="true"></span>
+              {{ tab.label }}
+              <span class="status-chip-count">{{ statusCount(tab.value) }}</span>
+            </button>
+          </div>
+
+          <div class="filter-search">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <input
+              id="f-kw"
+              v-model="filters.keyword"
+              type="search"
+              placeholder="搜索名称 / 编号 / 路段 / 地址"
+              aria-label="关键词搜索"
+            >
+            <button
+              v-if="filters.keyword"
+              class="filter-search-clear"
+              type="button"
+              aria-label="清空关键词"
+              @click="filters.keyword = ''"
             >×</button>
           </div>
+
+          <button
+            class="mobile-filter-trigger"
+            type="button"
+            :aria-expanded="mobileFiltersOpen"
+            @click="mobileFiltersOpen = !mobileFiltersOpen"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h16M7 12h10M10 18h4" />
+            </svg>
+            筛选
+            <span v-if="activeFilterCount" class="mobile-filter-count">{{ activeFilterCount }}</span>
+          </button>
         </div>
-        <div class="filters-body">
-          <div class="filters-row">
-            <div class="field">
-              <label for="f-road">所在公路</label>
-              <select id="f-road" v-model="filters.road">
-                <option value="">全部公路</option>
-                <option v-for="r in roads" :key="r" :value="r">{{ r }}</option>
-              </select>
-            </div>
 
-            <div class="field">
-              <label for="f-status">租赁状态</label>
-              <select id="f-status" v-model="filters.status">
-                <option value="">全部状态</option>
-                <option value="AVAILABLE">可租赁</option>
-                <option value="RESERVED">已预定</option>
-                <option value="RENTED">已租赁</option>
-                <option value="PAUSED">暂停出租</option>
-              </select>
-            </div>
+        <div class="filter-bar-advanced">
+          <label class="filter-inline" for="f-road">
+            <span>公路</span>
+            <select id="f-road" v-model="filters.road">
+              <option value="">全部公路</option>
+              <option v-for="r in roads" :key="r" :value="r">{{ r }}</option>
+            </select>
+          </label>
 
-            <div class="field">
-              <label for="f-min">最低价（元）</label>
-              <input id="f-min" v-model="filters.minPrice" type="number" min="0" placeholder="不限">
-            </div>
-
-            <div class="field">
-              <label for="f-max">最高价（元）</label>
-              <input id="f-max" v-model="filters.maxPrice" type="number" min="0" placeholder="不限">
-            </div>
-
-            <div class="field field-grow">
-              <label for="f-kw">关键词</label>
-              <input
-                id="f-kw"
-                v-model="filters.keyword"
-                type="search"
-                placeholder="搜索名称 / 编号 / 路段 / 地址"
-              >
-            </div>
-
-            <div class="field field-grow">
-              <label for="f-sort">排序</label>
-              <select id="f-sort" v-model="filters.sort">
-                <option value="newest">最新发布</option>
-                <option value="priceAsc">价格从低到高</option>
-                <option value="priceDesc">价格从高到低</option>
-              </select>
-            </div>
+          <div class="filter-inline filter-price">
+            <span>价格</span>
+            <input
+              id="f-min"
+              v-model="filters.minPrice"
+              type="number"
+              min="0"
+              placeholder="最低"
+              aria-label="最低价（元）"
+            >
+            <em>—</em>
+            <input
+              id="f-max"
+              v-model="filters.maxPrice"
+              type="number"
+              min="0"
+              placeholder="最高"
+              aria-label="最高价（元）"
+            >
+            <i>元</i>
           </div>
 
-          <div class="filters-meta">
-            <span>共 <strong>{{ items.length }}</strong> 块广告牌</span>
-            <span class="filters-tip">数据来源：后台管理端</span>
-          </div>
+          <label class="filter-inline" for="f-sort">
+            <span>排序</span>
+            <select id="f-sort" v-model="filters.sort">
+              <option value="newest">最新发布</option>
+              <option value="priceAsc">价格从低到高</option>
+              <option value="priceDesc">价格从高到低</option>
+            </select>
+          </label>
+
+          <button
+            v-if="activeFilterCount"
+            class="filter-clear-btn"
+            type="button"
+            @click="resetFilters"
+          >清除筛选</button>
+
+          <span class="filter-result">
+            共 <strong>{{ items.length }}</strong> 块符合条件 · 覆盖 {{ roadCount }} 条公路
+          </span>
+          <button
+            class="filter-collapse-btn"
+            type="button"
+            @click="mobileFiltersOpen = false"
+          >收起</button>
         </div>
-        <div class="mobile-sheet-actions">
-          <button class="btn btn-ghost" type="button" @click="resetFilters">重置</button>
-          <button class="btn btn-primary" type="button" @click="mobileFiltersOpen = false">完成</button>
+
+        <div v-if="activeFilterChips.length" class="filter-chips">
+          <span class="filter-chips-label">已选条件</span>
+          <button
+            v-for="chip in activeFilterChips"
+            :key="chip.key"
+            class="filter-chip"
+            type="button"
+            :title="'移除' + chip.label"
+            @click="removeFilter(chip.key)"
+          >
+            {{ chip.label }} <span aria-hidden="true">×</span>
+          </button>
         </div>
       </section>
 
@@ -989,14 +1180,7 @@ function goAdmin() {
       <section v-if="view === 'list'" class="panel list-panel">
         <div class="panel-head">
           <div class="panel-title">广告牌列表</div>
-          <span class="panel-hint">点击卡片查看完整详情</span>
-          <button class="mobile-filter-trigger" type="button" @click="mobileFiltersOpen = true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 6h16M7 12h10M10 18h4" />
-            </svg>
-            筛选
-            <span v-if="activeFilterCount" class="mobile-filter-count">{{ activeFilterCount }}</span>
-          </button>
+          <span class="panel-hint">点击卡片查看完整详情 · 详情内可直接让 AI 评估</span>
         </div>
 
         <div v-if="loading" class="empty-state">
@@ -1024,14 +1208,19 @@ function goAdmin() {
       <!-- 视图二：地图定位（整幅铺开，图钉随上方筛选条件变化） -->
       <section v-else-if="view === 'map'" class="map-panel">
         <div class="map-head">
-          <span class="map-title">地图定位</span>
-          <button class="mobile-filter-trigger" type="button" @click="mobileFiltersOpen = true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M4 6h16M7 12h10M10 18h4" />
+          <button class="map-back-btn" type="button" @click="view = 'list'">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M15 5l-7 7 7 7" />
             </svg>
-            筛选
-            <span v-if="activeFilterCount" class="mobile-filter-count">{{ activeFilterCount }}</span>
+            返回列表
           </button>
+          <span class="map-title">地图定位</span>
+          <div class="map-legend" aria-label="图钉颜色说明">
+            <span class="map-legend-item"><i class="legend-dot green"></i>可租赁</span>
+            <span class="map-legend-item"><i class="legend-dot amber"></i>已预定</span>
+            <span class="map-legend-item"><i class="legend-dot red"></i>已租赁</span>
+            <span class="map-legend-item"><i class="legend-dot gray"></i>暂停出租</span>
+          </div>
           <span class="map-tip">
             <template v-if="filters.road">
               <span class="map-road-chip">{{ filters.road }}</span>
@@ -1349,6 +1538,7 @@ function goAdmin() {
       :fields="customFields"
       @close="detail = null"
       @locate="locateFromModal"
+      @consult="consultBillboard"
     />
 
     <!-- 管理入口密码验证 -->
@@ -1359,3 +1549,391 @@ function goAdmin() {
     />
   </div>
 </template>
+
+<style scoped>
+/* ---------------- 页头：列表 / 地图快捷切换 ---------------- */
+.page-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-bottom: 2px;
+}
+.view-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: var(--shadow-sm);
+}
+.view-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.view-switch-btn svg { width: 15px; height: 15px; }
+.view-switch-btn:hover { color: var(--primary); background: var(--primary-light); }
+.view-switch-btn.active {
+  background: var(--primary);
+  color: #fff;
+  box-shadow: 0 1px 3px rgba(16, 29, 48, 0.18);
+}
+
+/* ---------------- 可点击的统计卡片 ---------------- */
+.stats-actions .stat-card {
+  position: relative;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+.stats-actions .stat-card:hover {
+  border-color: var(--primary-border);
+  box-shadow: var(--shadow-md);
+  transform: translateY(-1px);
+}
+.stats-actions .stat-card.is-active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px rgba(26, 95, 180, 0.12);
+}
+.stat-card-hint {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--primary);
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.stats-actions .stat-card:hover .stat-card-hint,
+.stats-actions .stat-card.is-active .stat-card-hint { opacity: 1; }
+.stat-card-hint::after { content: " ›"; }
+
+/* ---------------- 筛选栏 ---------------- */
+.filter-bar {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+.filter-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.status-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.status-chip:hover { border-color: var(--primary-border); color: var(--primary); }
+.status-chip.active {
+  background: var(--primary-light);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+.status-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+  flex: 0 0 auto;
+}
+.status-chip-green .status-chip-dot { background: var(--green); }
+.status-chip-amber .status-chip-dot { background: var(--amber); }
+.status-chip-red .status-chip-dot { background: var(--red); }
+.status-chip-gray .status-chip-dot { background: #94a3b8; }
+.status-chip-count {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: #f1f4f8;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.status-chip.active .status-chip-count {
+  background: #fff;
+  color: var(--primary);
+}
+.filter-search {
+  position: relative;
+  flex: 1 1 260px;
+  max-width: 400px;
+  margin-left: auto;
+  min-width: 180px;
+}
+.filter-search > svg {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.filter-search input {
+  width: 100%;
+  height: 32px;
+  padding: 0 30px 0 33px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: #f8fafc;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.filter-search input:focus {
+  border-color: var(--primary);
+  background: #fff;
+  box-shadow: 0 0 0 2px rgba(26, 95, 180, 0.12);
+}
+.filter-search input::placeholder { color: #a8b0bc; }
+.filter-search-clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border: 0;
+  border-radius: 50%;
+  background: #e6ebf1;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: inherit;
+}
+.filter-search-clear:hover { background: #d8e0ea; }
+
+.filter-bar-advanced {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 11px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--border-light);
+}
+.filter-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.filter-inline > span { flex: 0 0 auto; }
+.filter-inline select,
+.filter-inline input {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.filter-inline select { min-width: 132px; }
+.filter-inline select:focus,
+.filter-inline input:focus { border-color: var(--primary); }
+.filter-price input { width: 80px; }
+.filter-price em,
+.filter-price i {
+  font-style: normal;
+  color: var(--text-3);
+}
+.filter-clear-btn {
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+.filter-clear-btn:hover { text-decoration: underline; }
+.filter-result {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.filter-result strong { color: var(--text); font-weight: 600; }
+.filter-collapse-btn {
+  display: none;
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.filter-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 9px;
+}
+.filter-chips-label {
+  font-size: 11px;
+  color: var(--text-3);
+}
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--primary-border);
+  border-radius: 11px;
+  background: var(--primary-light);
+  color: var(--primary);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.filter-chip:hover { background: #dcebfb; }
+.filter-chip span { margin-left: 4px; opacity: 0.65; }
+
+/* ---------------- 地图图例 / 返回 ---------------- */
+.map-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 26px;
+  padding: 0 8px 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 13px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.map-back-btn:hover { border-color: var(--primary-border); color: var(--primary); }
+.map-back-btn svg { width: 14px; height: 14px; }
+.map-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.map-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.legend-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.legend-dot.green { background: var(--green); }
+.legend-dot.amber { background: var(--amber); }
+.legend-dot.red { background: var(--red); }
+.legend-dot.gray { background: #94a3b8; }
+
+@media (max-width: 1320px) {
+  .stat-card-hint { display: none; }
+}
+
+@media (max-width: 1100px) {
+  .page-head-actions { padding-bottom: 0; }
+  .view-switch-btn { height: 28px; padding: 0 9px; font-size: 12px; }
+  .filter-bar { padding: 10px 12px; margin-bottom: 10px; }
+  .filter-bar-row { flex-wrap: wrap; gap: 8px; }
+  .filter-search {
+    order: 1;
+    flex: 1 1 auto;
+    max-width: none;
+    margin-left: 0;
+  }
+  .filter-search input { height: 34px; }
+  .mobile-filter-trigger {
+    order: 1;
+    margin-left: 0;
+    height: 34px;
+    flex: 0 0 auto;
+  }
+  .status-chips {
+    order: 2;
+    width: 100%;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    padding-bottom: 0;
+    gap: 5px;
+  }
+  .status-chip { flex: 0 0 auto; height: 27px; padding: 0 8px; font-size: 11.5px; }
+  .filter-bar-advanced {
+    display: none;
+    align-items: stretch;
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .filter-bar.advanced-open .filter-bar-advanced {
+    display: flex;
+    flex-direction: column;
+  }
+  .filter-inline {
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .filter-inline select { flex: 1 1 auto; min-width: 0; }
+  .filter-price input { flex: 1 1 0; width: auto; }
+  .filter-result { margin-left: 0; }
+  .filter-collapse-btn { display: inline-flex; align-self: flex-end; }
+  .map-legend { display: none; }
+  .map-back-btn { display: none; }
+}
+</style>

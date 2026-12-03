@@ -7,6 +7,7 @@
 import { onMounted, reactive, ref } from 'vue'
 import { api, getToken } from '../api'
 import { toast } from '../utils/toast'
+import { confirm } from '../utils/confirm'
 
 const emit = defineEmits(['unauthorized'])
 
@@ -173,7 +174,13 @@ async function setDefaultTemplate(template) {
 }
 
 async function deleteTemplate(template) {
-  if (!window.confirm(`确认停用模板「${template.name}」？\n已生成合同使用模板副本，不受影响。`)) return
+  const ok = await confirm({
+    title: '停用合同模板',
+    message: `确认停用模板「${template.name}」？\n已生成的合同使用模板副本，不受影响。`,
+    confirmText: '停用模板',
+    danger: true,
+  })
+  if (!ok) return
   try {
     await api.deleteContractTemplate(template.id)
     templates.value = await api.contractTemplates()

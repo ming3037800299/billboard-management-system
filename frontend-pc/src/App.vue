@@ -1,6 +1,7 @@
 <script setup>
-// 根组件：路由视图 + 全局 toast 提示宿主
+// 根组件：路由视图 + 全局 toast 提示宿主 + 全局确认弹窗
 import { toasts } from './utils/toast'
+import ConfirmHost from './components/ConfirmHost.vue'
 </script>
 
 <template>
@@ -10,4 +11,5 @@ import { toasts } from './utils/toast'
       {{ t.message }}
     </div>
   </div>
+  <ConfirmHost />
 </template>

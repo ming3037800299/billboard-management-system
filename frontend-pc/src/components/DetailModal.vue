@@ -7,6 +7,7 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { fmtDateTime, fmtPrice, statusInfo } from '../utils/format'
+import { toast } from '../utils/toast'
 
 const props = defineProps({
   /** 广告牌视图对象 */
@@ -15,12 +16,54 @@ const props = defineProps({
   fields: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['close', 'locate'])
+const emit = defineEmits(['close', 'locate', 'consult'])
 
 const images = computed(() => props.item.images || [])
 const imageMeta = computed(() => props.item.imageMeta || [])
 const activeIndex = ref(0)
 const st = computed(() => statusInfo(props.item.status))
+
+/** 状态说明：让访客一眼看懂“现在能不能租、下一步做什么”。 */
+const statusNotice = computed(() => {
+  switch (props.item.status) {
+    case 'AVAILABLE':
+      return { tone: 'ok', text: '当前可租赁，可预约投放。建议让 AI 结合位置和预算给出投放方案。' }
+    case 'RESERVED':
+      return { tone: 'warn', text: '该点位已被预定，暂不能重复预定；可让 AI 推荐同路段相似点位。' }
+    case 'RENTED':
+      return { tone: 'danger', text: '该点位已出租；可让 AI 推荐同路段或同价位仍可租的点位。' }
+    case 'PAUSED':
+      return { tone: 'muted', text: '该点位暂停出租；可稍后再来，或先咨询其他可租点位。' }
+    default:
+      return { tone: 'muted', text: '该点位状态待确认，可咨询运营人员。' }
+  }
+})
+
+const consultLabel = computed(() =>
+  props.item.status === 'AVAILABLE' ? '让 AI 评估这个点位' : '找相似的可租点位',
+)
+
+async function copyCode() {
+  const code = props.item.code || ''
+  if (!code) return
+  try {
+    await navigator.clipboard.writeText(code)
+    toast('广告牌编号已复制')
+  } catch (e) {
+    const input = document.createElement('textarea')
+    input.value = code
+    document.body.appendChild(input)
+    input.select()
+    try {
+      document.execCommand('copy')
+      toast('广告牌编号已复制')
+    } catch (err) {
+      toast('复制失败，请手动复制编号', 'error')
+    } finally {
+      document.body.removeChild(input)
+    }
+  }
+}
 
 /** 当前主图对应的分类 / 封面信息（历史数据无元信息时不显示）。 */
 const activeMeta = computed(() =>
@@ -166,12 +209,21 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
         <div class="detail-head">
           <div>
             <div class="detail-title">{{ item.name }}</div>
-            <div class="detail-code">编号：{{ item.code }}</div>
+            <div class="detail-code">
+              编号：{{ item.code }}
+              <button class="detail-copy-btn" type="button" @click="copyCode">复制</button>
+            </div>
           </div>
           <div class="detail-price">
             <span class="price-num">{{ priceText }}</span>
             <span class="price-unit">{{ item.priceUnit || '' }}</span>
           </div>
+        </div>
+
+        <!-- 状态说明：能租 / 不能租，以及下一步建议 -->
+        <div class="detail-status-notice" :class="'tone-' + statusNotice.tone">
+          <span class="notice-dot" aria-hidden="true"></span>
+          <span>{{ statusNotice.text }}</span>
         </div>
 
         <!-- 参数表 -->
@@ -195,13 +247,79 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
       <div class="detail-actions">
         <button class="btn btn-ghost" type="button" @click="emit('close')">关闭</button>
         <button
-          class="btn btn-primary"
+          class="btn btn-ghost"
           type="button"
           :disabled="!hasCoord"
           :title="hasCoord ? '在地图中查看位置' : '该广告牌暂未标注坐标'"
           @click="emit('locate', item)"
         >在地图中查看位置</button>
+        <button
+          class="btn btn-primary"
+          type="button"
+          @click="emit('consult', item)"
+        >{{ consultLabel }}</button>
       </div>
     </div>
   </div>
 </template>
+
+<style scoped>
+.detail-copy-btn {
+  margin-left: 8px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.detail-copy-btn:hover {
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+.detail-status-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 12px 0 2px;
+  padding: 10px 12px;
+  border-radius: 5px;
+  background: #f5f8fb;
+  border: 1px solid var(--border-light);
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.detail-status-notice.tone-ok {
+  background: #f1faf4;
+  border-color: #cfe9d9;
+  color: #1f7a45;
+}
+.detail-status-notice.tone-warn {
+  background: #fff9ef;
+  border-color: #ecd9b5;
+  color: #91600f;
+}
+.detail-status-notice.tone-danger {
+  background: #fdf3f2;
+  border-color: #efc9c5;
+  color: #a93226;
+}
+.detail-status-notice.tone-muted {
+  background: #f6f7f9;
+  border-color: #e3e7ec;
+  color: #5c6675;
+}
+.notice-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  margin-top: 7px;
+  flex: 0 0 auto;
+}
+.detail-actions { flex-wrap: wrap; }
+</style>

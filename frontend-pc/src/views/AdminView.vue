@@ -2,22 +2,22 @@
 /**
  * 后台管理页（/admin）：
  *   - 未登录：密码验证视图（令牌存 localStorage，滑动过期 2 小时）
- *   - 已登录：左侧列表（关键词 / 状态 / 含已删除筛选 + 新增、编辑、删除、恢复）
- *             右侧表单（基本信息 / 地图选点 / 报价 / 参数 / 图片 / 描述）
+ *   - 已登录：广告牌列表（状态快捷筛选）→ 右侧详情抽屉（看状态 / 快捷改状态）
+ *             → 独立编辑页（常驻保存栏 + 未保存提醒）
+ *   - 预定与合同：流程步骤条 + 每行「下一步」主操作
  *   - 保存后前台 15 秒内自动同步，无需手动刷新
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
 import { api, clearToken, getSiteConfig, getToken, setToken } from '../api'
 import { fmtDateTime, fmtPrice, statusInfo } from '../utils/format'
 import { toast } from '../utils/toast'
+import { confirm } from '../utils/confirm'
 import TMapMap from '../components/TMapMap.vue'
+import AppDrawer from '../components/AppDrawer.vue'
 import DatabaseMaintenancePanel from '../components/DatabaseMaintenancePanel.vue'
 import BillboardExtraFields from '../components/BillboardExtraFields.vue'
 import ContractWorkspace from '../components/ContractWorkspace.vue'
 import ContractSettingsPanel from '../components/ContractSettingsPanel.vue'
-
-const router = useRouter()
 
 const logged = ref(!!getToken())
 const siteName = ref('公路广告牌租赁定位平台')
@@ -86,10 +86,15 @@ async function doLogout() {
   logged.value = false
   adminView.value = 'billboards'
   reservationSeed.value = null
+  billboardMode.value = 'list'
+  closeDrawer()
+  contractFocusId.value = null
   knowledge.value = null
   customFieldGroups.value = []
   resetForm()
   items.value = []
+  overviewItems.value = []
+  allReservations.value = []
   apiItems.value = []
   apiTestResult.value = null
   apiError.value = ''
@@ -114,6 +119,129 @@ const items = ref([])
 const loadingList = ref(false)
 const filters = reactive({ keyword: '', status: '', includeDeleted: false, sort: 'newest' })
 
+/** 全量广告牌（不受筛选影响）：状态标签数量与抽屉概览使用 */
+const overviewItems = ref([])
+/** 全量预定：判断某块广告牌是否处于预定 / 已签流程中 */
+const allReservations = ref([])
+
+/** 广告牌管理当前模式：list=列表，edit=独立编辑页 */
+const billboardMode = ref('list')
+/** 右侧详情抽屉 */
+const drawerOpen = ref(false)
+const drawerItem = ref(null)
+const statusSaving = ref(false)
+/** 编辑页保存后的错误提示（字段级校验失败时显示在表单顶部） */
+const formError = ref('')
+/** 编辑页进入时的快照，用于判断是否有未保存修改 */
+const editorSnapshot = ref('')
+/** 从广告牌抽屉跳转到预定详情时携带的预定 ID */
+const contractFocusId = ref(null)
+
+const STATUS_TABS = [
+  { value: '', label: '全部' },
+  { value: 'AVAILABLE', label: '可租赁' },
+  { value: 'RESERVED', label: '已预定' },
+  { value: 'RENTED', label: '已租赁' },
+  { value: 'PAUSED', label: '暂停出租' },
+]
+
+/** 抽屉内的快捷状态选项（已预定由流程写入，不提供手动切换） */
+const QUICK_STATUS_OPTIONS = [
+  { value: 'AVAILABLE', label: '可租赁' },
+  { value: 'PAUSED', label: '暂停出租' },
+  { value: 'RENTED', label: '已租赁' },
+]
+
+const statusCounts = computed(() => {
+  const source = overviewItems.value
+  return {
+    '': source.length,
+    AVAILABLE: source.filter((it) => it.status === 'AVAILABLE').length,
+    RESERVED: source.filter((it) => it.status === 'RESERVED').length,
+    RENTED: source.filter((it) => it.status === 'RENTED').length,
+    PAUSED: source.filter((it) => it.status === 'PAUSED').length,
+  }
+})
+
+function setStatusFilter(value) {
+  filters.status = filters.status === value ? '' : value
+}
+
+function resetFilters() {
+  filters.keyword = ''
+  filters.status = ''
+  filters.includeDeleted = false
+  filters.sort = 'newest'
+}
+
+/** 抽屉中该广告牌当前未完成的预定（用于锁定状态并给出“去处理”入口） */
+const activeReservation = computed(() => {
+  const item = drawerItem.value
+  if (!item) return null
+  return allReservations.value.find((r) =>
+    r.billboardId === item.id && ['CONFIRMED', 'SIGNED'].includes(r.status)) || null
+})
+
+/** 有未完成预定时，广告牌状态必须由预定 / 合同流程变更 */
+const statusLocked = computed(() => !!activeReservation.value)
+
+/** 编辑页同样受预约流程约束（此时抽屉可能已关闭，按 form.id 判断）。 */
+const editorStatusLocked = computed(() => {
+  if (form.id == null) return false
+  return allReservations.value.some((r) =>
+    r.billboardId === form.id && ['CONFIRMED', 'SIGNED'].includes(r.status))
+})
+
+const editorDirty = computed(() => {
+  if (billboardMode.value !== 'edit' || !editorSnapshot.value) return false
+  return snapshotForm() !== editorSnapshot.value
+})
+
+/** 编辑页分区导航 */
+const EDITOR_SECTIONS = [
+  { key: 'basic', label: '基本信息' },
+  { key: 'location', label: '位置坐标' },
+  { key: 'price', label: '租赁报价' },
+  { key: 'params', label: '广告位参数' },
+  { key: 'images', label: '图片资料' },
+  { key: 'description', label: '补充描述' },
+]
+
+function scrollToEditorSection(key) {
+  const el = document.getElementById('bb-sec-' + key)
+  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function snapshotForm() {
+  return JSON.stringify({
+    form: { ...form, extraValues: { ...form.extraValues } },
+    images: imageItems.value.map((i) => ({
+      url: i.url,
+      name: i.name,
+      category: i.category,
+      cover: !!i.cover,
+    })),
+  })
+}
+
+/** 统一的概览刷新：状态数量 + 预定关系（失败不阻塞主流程） */
+let overviewSeq = 0
+async function loadOverview() {
+  if (!logged.value) return
+  const seq = ++overviewSeq
+  try {
+    const [list, reservations] = await Promise.all([
+      api.adminList({}),
+      api.reservations({}).catch(() => []),
+    ])
+    if (seq !== overviewSeq) return
+    overviewItems.value = list
+    allReservations.value = reservations
+  } catch (e) {
+    // 概览失败不影响列表操作
+  }
+}
+
 let searchTimer = null
 /** 列表请求序号：只接受最后一次请求的响应，避免旧关键词覆盖新筛选结果 */
 let listSeq = 0
@@ -121,6 +249,7 @@ let listSeq = 0
 onBeforeUnmount(() => {
   clearTimeout(searchTimer)
   cleanupPendingImports()
+  window.removeEventListener('beforeunload', handleBeforeUnload)
 })
 
 watch(
@@ -199,6 +328,7 @@ async function rebuildKnowledge() {
 }
 
 watch(adminView, (v) => {
+  if (v === 'billboards') loadOverview()
   if (v === 'knowledge') loadKnowledge()
   if (v === 'apis') loadApis()
 })
@@ -246,6 +376,8 @@ const VIEW_META = {
 
 /** 从广告牌行直接发起预定：切到预定与合同视图，并把广告牌交给工作台预填。 */
 function startReservation(billboard) {
+  if (!billboard) return
+  closeDrawer()
   reservationSeed.value = { ...billboard, __seedAt: Date.now() }
   adminView.value = 'contracts'
 }
@@ -468,9 +600,12 @@ async function saveApi() {
 
 async function deleteApi(item) {
   if (!item || item.id == null) return
-  const ok = window.confirm(
-    `确认删除 API 配置「${item.name}」？\n删除后该类型将自动使用下一条启用配置或 application.yml 默认值。`,
-  )
+  const ok = await confirm({
+    title: '删除 API 配置',
+    message: `确认删除 API 配置「${item.name}」？\n删除后该类型将自动使用下一条启用配置或 application.yml 默认值。`,
+    confirmText: '删除配置',
+    danger: true,
+  })
   if (!ok) return
   try {
     await api.adminApiDelete(item.id)
@@ -896,6 +1031,9 @@ function resetForm() {
 
 function newItem() {
   resetForm()
+  formError.value = ''
+  billboardMode.value = 'edit'
+  editorSnapshot.value = snapshotForm()
   nextTick(() => window.scrollTo({ top: 0, behavior: 'smooth' }))
 }
 
@@ -972,19 +1110,177 @@ async function editItem(item) {
   }
 }
 
+/* ---------------- 列表 / 抽屉 / 编辑页流转 ---------------- */
+
+/** 打开某条广告牌的详情抽屉（列表行点击的默认动作）。 */
+function openDrawer(item) {
+  drawerItem.value = item
+  drawerOpen.value = true
+}
+
+function closeDrawer() {
+  drawerOpen.value = false
+  drawerItem.value = null
+}
+
+/** 从抽屉进入独立编辑页。 */
+async function openEdit(item) {
+  if (!item) return
+  drawerOpen.value = false
+  billboardMode.value = 'edit'
+  formError.value = ''
+  await nextTick()
+  await editItem(item)
+  editorSnapshot.value = snapshotForm()
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function openEditFromDrawer() {
+  openEdit(drawerItem.value)
+}
+
+/** 返回列表；有未保存修改时先确认，避免误丢数据。 */
+async function backToList() {
+  if (editorDirty.value) {
+    const ok = await confirm({
+      title: '放弃未保存的修改？',
+      message: '当前广告牌资料还没有保存，返回列表后本次修改将丢失。',
+      confirmText: '放弃修改',
+      cancelText: '继续编辑',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  cleanupPendingImports()
+  formError.value = ''
+  billboardMode.value = 'list'
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+/** 前台预览：新窗口打开首页并直接弹出该广告牌详情。 */
+function frontView(item) {
+  if (!item) return
+  window.open('/?billboard=' + item.id, '_blank', 'noopener')
+}
+
+/** 跳到预定与合同，并可携带要打开的预定。 */
+function goContracts(reservationId = null) {
+  contractFocusId.value = reservationId || null
+  closeDrawer()
+  adminView.value = 'contracts'
+}
+
+/** 侧边栏切换前检查编辑页是否有未保存修改。 */
+async function switchAdminView(next) {
+  if (next === adminView.value) return
+  if (adminView.value === 'billboards' && billboardMode.value === 'edit' && editorDirty.value) {
+    const ok = await confirm({
+      title: '放弃未保存的修改？',
+      message: '当前广告牌资料还没有保存，离开广告牌管理后本次修改将丢失。',
+      confirmText: '放弃并离开',
+      cancelText: '继续编辑',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  if (next !== 'billboards') {
+    billboardMode.value = 'list'
+    closeDrawer()
+  }
+  adminView.value = next
+}
+
+/** 前台展示：编辑未保存时先确认，再新窗口打开。 */
+async function openPortal() {
+  if (adminView.value === 'billboards' && billboardMode.value === 'edit' && editorDirty.value) {
+    const ok = await confirm({
+      title: '放弃未保存的修改？',
+      message: '当前广告牌资料还没有保存，打开前台后本次修改将丢失。',
+      confirmText: '放弃并打开',
+      cancelText: '继续编辑',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  window.open('/', '_blank', 'noopener')
+}
+
+/** 用现有记录拼出“只改状态”的完整表单，复用编辑接口并保留图片与扩展字段。 */
+function billboardFormData(item, status) {
+  const fd = new FormData()
+  fd.append('name', item.name || '')
+  fd.append('code', item.code || '')
+  fd.append('road', item.road || '')
+  fd.append('section', item.section || '')
+  fd.append('address', item.address || '')
+  fd.append('longitude', item.longitude == null ? '' : String(item.longitude))
+  fd.append('latitude', item.latitude == null ? '' : String(item.latitude))
+  fd.append('price', item.price == null ? '' : String(item.price))
+  fd.append('priceUnit', item.priceUnit || '元/月')
+  fd.append('priceNote', item.priceNote || '')
+  fd.append('size', item.size || '')
+  fd.append('material', item.material || '')
+  fd.append('visibleArea', item.visibleArea || '')
+  fd.append('audience', item.audience || '')
+  fd.append('status', status)
+  fd.append('description', item.description || '')
+  fd.append('keepImages', JSON.stringify(item.images || []))
+  fd.append('imageMeta', JSON.stringify((item.imageMeta || []).map((m) => ({
+    url: m.url,
+    category: m.category,
+    cover: !!m.cover,
+    name: m.name || '',
+  }))))
+  fd.append('extraValues', JSON.stringify(item.extraValues || {}))
+  return fd
+}
+
+/** 抽屉内快捷修改租赁状态（状态变更后立即前台生效）。 */
+async function changeBillboardStatus(nextStatus) {
+  const item = drawerItem.value
+  if (!item || item.deleted || statusSaving.value || statusLocked.value) return
+  if (nextStatus === item.status) return
+  if (nextStatus === 'RENTED') {
+    const ok = await confirm({
+      title: '标记为已租赁？',
+      message: '手动标记只改广告牌状态，不会生成合同或产生签约记录。\n如已走完签约流程，请使用「预定与合同」完成签署。',
+      confirmText: '标记为已租赁',
+    })
+    if (!ok) return
+  }
+  statusSaving.value = true
+  try {
+    const saved = await api.adminUpdate(item.id, billboardFormData(item, nextStatus))
+    drawerItem.value = saved
+    const label = STATUS_OPTIONS.find((s) => s.value === nextStatus)?.label || nextStatus
+    toast(`状态已更新为「${label}」，前台将自动同步`)
+    await Promise.all([loadList(), loadOverview()])
+  } catch (e) {
+    handleError(e, '状态更新失败')
+  } finally {
+    statusSaving.value = false
+  }
+}
+
 /** 组装 multipart 表单并提交（新增 / 编辑）。 */
 async function save() {
   if (saving.value) return
+  formError.value = ''
   if (!form.name.trim()) {
-    toast('请填写广告牌名称', 'error')
+    formError.value = '请填写广告牌名称后再保存。'
+    scrollToEditorSection('basic')
     return
   }
   if (!form.code.trim()) {
-    toast('请填写广告牌编号', 'error')
+    formError.value = '请填写广告牌编号后再保存。'
+    scrollToEditorSection('basic')
     return
   }
   const extraValues = collectExtraValues()
-  if (!validateExtraValues(extraValues)) return
+  if (!validateExtraValues(extraValues)) {
+    formError.value = '还有必填的扩展字段未填写，请检查表单。'
+    return
+  }
 
   const fd = new FormData()
   fd.append('name', form.name.trim())
@@ -1019,9 +1315,14 @@ async function save() {
       ? await api.adminCreate(fd)
       : await api.adminUpdate(form.id, fd)
     toast(isCreate ? '新增成功，前台将自动同步' : '保存成功，前台将自动同步')
-    await loadList()
-    await editItem(saved)
+    await Promise.all([loadList(), loadOverview()])
+    // 保存后回到列表并打开该广告牌详情，方便继续预定 / 查看前台效果
+    billboardMode.value = 'list'
+    drawerItem.value = saved
+    drawerOpen.value = true
+    window.scrollTo({ top: 0, behavior: 'smooth' })
   } catch (e) {
+    formError.value = e?.message || '保存失败，请稍后重试。'
     handleError(e, '保存失败')
   } finally {
     saving.value = false
@@ -1029,14 +1330,19 @@ async function save() {
 }
 
 async function removeItem(item) {
-  const ok = window.confirm(
-    `确认删除「${item.name}」？\n删除后前台立即隐藏该广告牌，数据仍保留，可勾选"含已删除"后恢复。`,
-  )
+  if (!item) return
+  const ok = await confirm({
+    title: '删除广告牌',
+    message: `确认删除「${item.name}」？\n删除后前台立即隐藏，数据仍保留；勾选“包含已删除记录”后可恢复。`,
+    confirmText: '删除',
+    danger: true,
+  })
   if (!ok) return
   try {
     await api.adminDelete(item.id)
     if (form.id === item.id) resetForm()
-    await loadList()
+    if (drawerItem.value?.id === item.id) closeDrawer()
+    await Promise.all([loadList(), loadOverview()])
     toast('已删除，前台将自动同步')
   } catch (e) {
     handleError(e, '删除失败')
@@ -1044,13 +1350,22 @@ async function removeItem(item) {
 }
 
 async function restoreItem(item) {
+  if (!item) return
   try {
-    await api.adminRestore(item.id)
-    await loadList()
+    const restored = await api.adminRestore(item.id)
+    await Promise.all([loadList(), loadOverview()])
+    if (drawerItem.value?.id === item.id) drawerItem.value = restored
     toast('已恢复，前台将自动同步')
   } catch (e) {
     handleError(e, '恢复失败')
   }
+}
+
+/** 编辑页未保存时拦截浏览器刷新 / 关闭。 */
+function handleBeforeUnload(e) {
+  if (!editorDirty.value) return
+  e.preventDefault()
+  e.returnValue = ''
 }
 
 /* ---------------- 生命周期 ---------------- */
@@ -1066,13 +1381,16 @@ onMounted(async () => {
   if (logged.value) {
     loadList()
     loadCustomFields()
+    loadOverview()
   }
+  window.addEventListener('beforeunload', handleBeforeUnload)
 })
 
 watch(logged, (v) => {
   if (v) {
     loadList()
     loadCustomFields()
+    loadOverview()
   }
 })
 </script>
@@ -1257,7 +1575,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'billboards' }"
           type="button"
-          @click="adminView = 'billboards'"
+          @click="switchAdminView('billboards')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="4" width="18" height="11" rx="1" />
@@ -1273,7 +1591,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'contracts' }"
           type="button"
-          @click="adminView = 'contracts'"
+          @click="switchAdminView('contracts')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M7 3h7l4 4v14H7z" />
@@ -1289,7 +1607,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'knowledge' }"
           type="button"
-          @click="adminView = 'knowledge'"
+          @click="switchAdminView('knowledge')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <ellipse cx="12" cy="5" rx="8" ry="3" />
@@ -1305,7 +1623,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'contractSettings' }"
           type="button"
-          @click="adminView = 'contractSettings'"
+          @click="switchAdminView('contractSettings')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 3l7 4v5c0 4.4-2.8 7.8-7 9-4.2-1.2-7-4.6-7-9V7z" />
@@ -1317,7 +1635,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'database' }"
           type="button"
-          @click="adminView = 'database'"
+          @click="switchAdminView('database')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <ellipse cx="12" cy="5" rx="7" ry="3" />
@@ -1329,7 +1647,7 @@ watch(logged, (v) => {
           class="oa-menu-item"
           :class="{ active: adminView === 'apis' }"
           type="button"
-          @click="adminView = 'apis'"
+          @click="switchAdminView('apis')"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 3v5M15 3v5M7 8h10v4a5 5 0 0 1-10 0V8z" />
@@ -1337,7 +1655,7 @@ watch(logged, (v) => {
           </svg>
           API 管理
         </button>
-        <button class="oa-menu-item" type="button" @click="router.push('/')">
+        <button class="oa-menu-item" type="button" @click="openPortal">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="4" width="18" height="12" rx="1" />
             <path d="M8 20h8M12 16v4" />
@@ -1402,89 +1720,172 @@ watch(logged, (v) => {
           </div>
         </div>
 
-        <div v-if="adminView === 'billboards'" class="admin-layout">
-          <!-- 左栏：列表 -->
-          <aside class="admin-list-panel">
-            <div class="admin-list-toolbar">
-              <button class="btn btn-primary" type="button" @click="newItem">新增广告牌</button>
-              <button class="btn btn-ghost" type="button" :disabled="loadingList" @click="loadList">
-                {{ loadingList ? '刷新中' : '刷新' }}
-              </button>
+        <div v-if="adminView === 'billboards'">
+          <!-- 列表模式：点击行查看详情，不再默认展示空表单 -->
+          <section v-if="billboardMode === 'list'" class="bb-admin">
+            <div class="bb-admin-toolbar">
+              <div class="bb-admin-summary">
+                <strong>共 {{ overviewItems.length || items.length }} 块广告牌</strong>
+                <span>点击任意一行查看详情与可执行操作</span>
+              </div>
+              <div class="bb-admin-toolbar-actions">
+                <button class="btn btn-ghost" type="button" :disabled="loadingList" @click="loadList">
+                  {{ loadingList ? '刷新中' : '刷新' }}
+                </button>
+                <button class="btn btn-primary" type="button" @click="newItem">+ 新增广告牌</button>
+              </div>
             </div>
 
-            <div class="admin-list-filters">
-              <input v-model="filters.keyword" type="search" placeholder="搜索名称 / 编号 / 路段 / 地址">
-              <div class="admin-filter-row">
-                <select v-model="filters.status">
-                  <option value="">全部状态</option>
-                  <option v-for="s in STATUS_OPTIONS" :key="s.value" :value="s.value">{{ s.label }}</option>
-                </select>
-                <select v-model="filters.sort">
+            <div class="bb-admin-filters">
+              <div class="status-chips" role="group" aria-label="按租赁状态筛选">
+                <button
+                  v-for="tab in STATUS_TABS"
+                  :key="tab.value || 'all'"
+                  class="status-chip"
+                  :class="{ active: filters.status === tab.value }"
+                  type="button"
+                  :aria-pressed="filters.status === tab.value"
+                  @click="setStatusFilter(tab.value)"
+                >
+                  {{ tab.label }}
+                  <span class="status-chip-count">{{ statusCounts[tab.value] }}</span>
+                </button>
+              </div>
+              <div class="bb-admin-filter-right">
+                <div class="filter-search">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" />
+                  </svg>
+                  <input v-model="filters.keyword" type="search" placeholder="搜索名称 / 编号 / 路段 / 地址">
+                </div>
+                <select v-model="filters.sort" class="bb-sort-select" aria-label="排序">
                   <option value="newest">最新发布</option>
                   <option value="priceAsc">价格升序</option>
                   <option value="priceDesc">价格降序</option>
                 </select>
+                <label class="admin-check">
+                  <input v-model="filters.includeDeleted" type="checkbox">
+                  <span>含已删除</span>
+                </label>
               </div>
-              <label class="admin-check">
-                <input v-model="filters.includeDeleted" type="checkbox">
-                <span>包含已删除记录</span>
-              </label>
             </div>
 
-            <div class="admin-list-meta">
-              共 <strong>{{ items.length }}</strong> 条记录
-            </div>
+            <div class="bb-table">
+              <div class="bb-table-head" aria-hidden="true">
+                <span>广告牌</span>
+                <span>公路 / 路段</span>
+                <span>报价</span>
+                <span>状态</span>
+                <span>最近更新</span>
+                <span>操作</span>
+              </div>
 
-            <div class="admin-list">
-              <div v-if="loadingList && !items.length" class="admin-list-empty">正在加载…</div>
-              <div v-else-if="!items.length" class="admin-list-empty">暂无广告牌数据，点击"新增广告牌"开始录入</div>
+              <div v-if="loadingList && !items.length" class="bb-table-empty">正在加载…</div>
+              <div v-else-if="!items.length" class="bb-table-empty">
+                <span>暂无符合条件的广告牌</span>
+                <button class="btn btn-ghost btn-sm" type="button" @click="resetFilters">清除筛选</button>
+              </div>
 
               <div
                 v-for="it in items"
                 :key="it.id"
-                class="admin-item"
-                :class="{ active: form.id === it.id, 'is-deleted': it.deleted }"
-                @click="editItem(it)"
+                class="bb-table-row"
+                :class="{ 'is-deleted': it.deleted }"
+                role="button"
+                tabindex="0"
+                @click="openDrawer(it)"
+                @keydown.enter.prevent="openDrawer(it)"
               >
-                <div class="admin-item-top">
-                  <span class="admin-item-name">{{ it.name }}</span>
+                <div class="bb-cell-main">
+                  <div class="bb-thumb">
+                    <img v-if="it.images && it.images.length" :src="it.images[0]" :alt="it.name" loading="lazy">
+                    <span v-else>无图</span>
+                  </div>
+                  <div class="bb-main-text">
+                    <strong>{{ it.name }}</strong>
+                    <span>{{ it.code }}</span>
+                  </div>
+                </div>
+                <div class="bb-cell-road">
+                  <span>{{ it.road || '未填写公路' }}</span>
+                  <small>{{ it.section || '—' }}</small>
+                </div>
+                <div class="bb-cell-price">
+                  <strong>{{ it.price == null || it.price === '' ? '面议' : '¥' + fmtPrice(it.price) }}</strong>
+                  <small>{{ it.priceUnit || '' }}</small>
+                </div>
+                <div class="bb-cell-status">
                   <span class="badge" :class="badgeOf(it).cls">{{ badgeOf(it).label }}</span>
                 </div>
-                <div class="admin-item-sub">
-                  <span>{{ it.code }}</span>
-                  <span>{{ it.road || '未填写公路' }}</span>
-                  <span v-if="it.section">{{ it.section }}</span>
-                </div>
-                <div class="admin-item-foot">
-                  <span class="admin-item-price">{{ it.price == null || it.price === '' ? '面议' : '¥' + fmtPrice(it.price) }} {{ it.priceUnit || '' }}</span>
-                  <div class="admin-item-actions" @click.stop>
-                    <button
-                      v-if="!it.deleted && it.status === 'AVAILABLE'"
-                      class="link-btn"
-                      type="button"
-                      @click="startReservation(it)"
-                    >预定</button>
-                    <button class="link-btn" type="button" @click="editItem(it)">编辑</button>
-                    <button v-if="!it.deleted" class="link-btn danger" type="button" @click="removeItem(it)">删除</button>
-                    <button v-else class="link-btn" type="button" @click="restoreItem(it)">恢复</button>
-                  </div>
+                <div class="bb-cell-time">{{ it.updatedAt ? fmtDateTime(it.updatedAt) : '—' }}</div>
+                <div class="bb-cell-actions" @click.stop @keydown.enter.stop>
+                  <button
+                    v-if="!it.deleted && it.status === 'AVAILABLE'"
+                    class="btn btn-primary btn-sm"
+                    type="button"
+                    @click="startReservation(it)"
+                  >预定</button>
+                  <button class="btn btn-ghost btn-sm" type="button" @click="openDrawer(it)">查看</button>
                 </div>
               </div>
             </div>
-          </aside>
 
-      <!-- 右栏：表单 -->
-      <section class="admin-form-panel">
-        <form class="admin-form" @submit.prevent="save">
-          <div class="form-head">
-            <h3>{{ editing ? '编辑广告牌' : '新增广告牌' }}</h3>
-            <span class="form-meta">
-              {{ editing ? '编号：' + form.code + '（保存后前台自动同步）' : '带 * 为必填项，保存后前台自动同步' }}
-            </span>
-          </div>
+            <div class="bb-admin-foot">
+              <span>
+                共 <strong>{{ items.length }}</strong> 条记录
+                <template v-if="filters.status">
+                  · 当前筛选：{{ STATUS_OPTIONS.find((s) => s.value === filters.status)?.label }}
+                </template>
+              </span>
+              <span>保存后前台 15 秒内自动同步</span>
+            </div>
+          </section>
+
+          <!-- 编辑模式：独立页面 + 常驻保存栏，避免在列表旁面对超长表单 -->
+          <section v-else class="bb-editor">
+            <div class="bb-editor-bar">
+              <button class="bb-back-btn" type="button" @click="backToList">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15 5l-7 7 7 7" />
+                </svg>
+                返回列表
+              </button>
+              <div class="bb-editor-title">
+                <h2>{{ editing ? '编辑广告牌' : '新增广告牌' }}</h2>
+                <span class="bb-editor-code">{{ editing ? '编号：' + (form.code || '未填写') : '带 * 为必填项' }}</span>
+                <span v-if="editorDirty" class="bb-editor-dirty">● 有未保存修改</span>
+              </div>
+              <div class="bb-editor-actions">
+                <button class="btn btn-ghost" type="button" @click="backToList">取消</button>
+                <button class="btn btn-primary" type="button" :disabled="saving" @click="save">
+                  {{ saving ? '保存中…' : '保存' }}
+                </button>
+              </div>
+            </div>
+
+            <nav class="bb-editor-nav" aria-label="表单分区导航">
+              <button
+                v-for="section in EDITOR_SECTIONS"
+                :key="section.key"
+                type="button"
+                @click="scrollToEditorSection(section.key)"
+              >{{ section.label }}</button>
+              <span class="bb-editor-nav-hint">保存后前台自动同步</span>
+            </nav>
+
+            <div v-if="formError" class="form-error-banner">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 7.5v5M12 16.5h.01" />
+              </svg>
+              {{ formError }}
+            </div>
+
+            <form class="admin-form bb-editor-form" @submit.prevent="save">
 
           <!-- 基本信息 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-basic" class="form-section">
             <legend>基本信息</legend>
             <div class="form-grid">
               <div class="form-field">
@@ -1514,19 +1915,26 @@ watch(logged, (v) => {
                     v-for="s in STATUS_OPTIONS"
                     :key="s.value"
                     class="radio-item"
-                    :class="{ checked: form.status === s.value }"
+                    :class="{ checked: form.status === s.value, disabled: editorStatusLocked && form.status !== s.value }"
                     type="button"
                     :aria-pressed="form.status === s.value"
+                    :disabled="editorStatusLocked && form.status !== s.value"
                     @click="form.status = s.value"
                   >{{ s.label }}</button>
                 </div>
+                <p v-if="editorStatusLocked" class="form-field-hint is-warn">
+                  该广告牌存在未完成的预定或签约合同，租赁状态由「预定与合同」流程管理，不能在此直接修改。
+                </p>
+                <p v-else class="form-field-hint">
+                  「已预定 / 已租赁」由预定与合同流程自动写入；这里可手动登记暂停出租或线下已租状态。
+                </p>
               </div>
               <BillboardExtraFields :fields="customFieldsFor('basic')" :values="form.extraValues" />
             </div>
           </fieldset>
 
           <!-- 位置坐标 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-location" class="form-section">
             <legend>位置坐标（地图选点）</legend>
             <div class="form-grid">
               <div class="form-field">
@@ -1564,7 +1972,7 @@ watch(logged, (v) => {
           </fieldset>
 
           <!-- 报价信息 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-price" class="form-section">
             <legend>租赁报价</legend>
             <div class="form-grid">
               <div class="form-field">
@@ -1587,7 +1995,7 @@ watch(logged, (v) => {
           </fieldset>
 
           <!-- 广告位参数 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-params" class="form-section">
             <legend>广告位参数</legend>
             <div class="form-grid">
               <div class="form-field">
@@ -1611,7 +2019,7 @@ watch(logged, (v) => {
           </fieldset>
 
           <!-- 扩展字段（由表单设计决定分区与位置） -->
-          <fieldset v-if="customFieldsFor('extension').length" class="form-section">
+          <fieldset v-if="customFieldsFor('extension').length" id="bb-sec-extension" class="form-section">
             <legend>扩展信息</legend>
             <div class="form-grid">
               <BillboardExtraFields :fields="customFieldsFor('extension')" :values="form.extraValues" />
@@ -1619,7 +2027,7 @@ watch(logged, (v) => {
           </fieldset>
 
           <!-- 图片资料 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-images" class="form-section">
             <legend>图片资料 <span class="img-legend-tip">支持压缩包批量上传，系统自动分类</span></legend>
 
             <div class="img-import-bar">
@@ -1686,37 +2094,161 @@ watch(logged, (v) => {
           </fieldset>
 
           <!-- 描述 -->
-          <fieldset class="form-section">
+          <fieldset id="bb-sec-description" class="form-section">
             <legend>补充描述</legend>
             <div class="form-field span-2">
               <textarea v-model="form.description" rows="4" placeholder="广告牌周边环境、可见角度、照明情况等补充说明"></textarea>
             </div>
           </fieldset>
 
-          <div class="form-actions">
+          <div class="form-actions bb-editor-foot">
             <button class="btn btn-primary" type="submit" :disabled="saving">
               {{ saving ? '保存中…' : (editing ? '保存修改' : '确认新增') }}
             </button>
-            <button class="btn btn-ghost" type="button" @click="resetForm">
-              {{ editing ? '取消编辑' : '清空表单' }}
-            </button>
+            <button class="btn btn-ghost" type="button" @click="backToList">取消</button>
             <span class="form-actions-spacer"></span>
-            <button
-              v-if="editing"
-              class="btn btn-danger"
-              type="button"
-              @click="removeItem({ id: form.id, name: form.name })"
-            >删除该广告牌</button>
+            <span class="bb-editor-foot-hint">保存后前台 15 秒内自动同步</span>
           </div>
         </form>
       </section>
+
+      <!-- 右侧详情抽屉：查看状态 + 快捷改状态 + 进入编辑 / 预定 -->
+      <AppDrawer
+        :open="drawerOpen"
+        :title="drawerItem?.name || '广告牌详情'"
+        :subtitle="drawerItem ? `编号 ${drawerItem.code} · 最近更新 ${drawerItem.updatedAt ? fmtDateTime(drawerItem.updatedAt) : '—'}` : ''"
+        width="560px"
+        @close="closeDrawer"
+      >
+        <template #header-actions>
+          <span v-if="drawerItem" class="badge" :class="badgeOf(drawerItem).cls">{{ badgeOf(drawerItem).label }}</span>
+        </template>
+
+        <div v-if="drawerItem" class="bb-drawer">
+          <div v-if="drawerItem.images && drawerItem.images.length" class="bb-drawer-cover">
+            <img :src="drawerItem.images[0]" :alt="drawerItem.name">
+            <span v-if="drawerItem.images.length > 1" class="bb-drawer-cover-count">
+              共 {{ drawerItem.images.length }} 张图
+            </span>
+          </div>
+          <div v-else class="bb-drawer-cover is-empty">暂无实拍图</div>
+
+          <div class="bb-drawer-block">
+            <div class="bb-drawer-block-head">
+              <h4>租赁状态</h4>
+              <span v-if="statusLocked" class="bb-lock-hint">由预定流程管理</span>
+            </div>
+            <div class="bb-quick-status" role="group" aria-label="快捷修改租赁状态">
+              <button
+                v-for="opt in QUICK_STATUS_OPTIONS"
+                :key="opt.value"
+                class="bb-status-btn"
+                :class="{ active: drawerItem.status === opt.value }"
+                type="button"
+                :disabled="statusLocked || statusSaving || drawerItem.deleted"
+                @click="changeBillboardStatus(opt.value)"
+              >{{ opt.label }}</button>
+            </div>
+            <p v-if="statusLocked" class="bb-drawer-note is-warn">
+              该广告牌存在未完成的预定 / 合同，状态需在流程中变更。
+              <button class="link-btn" type="button" @click="goContracts(activeReservation?.id)">去处理预定</button>
+            </p>
+            <p v-else-if="!drawerItem.deleted" class="bb-drawer-note">
+              点击状态立即生效；“已租赁”仅用于线下已租登记，正式签约请走预定流程。
+            </p>
+            <p v-if="drawerItem.deleted" class="bb-drawer-note is-warn">
+              该广告牌已删除，前台不可见；可恢复后继续使用。
+            </p>
+          </div>
+
+          <div v-if="activeReservation" class="bb-related-card">
+            <div class="bb-related-head">
+              <span class="bb-related-title">关联预定</span>
+              <span class="badge" :class="activeReservation.status === 'SIGNED' ? 'st-rented' : 'st-reserved'">
+                {{ activeReservation.statusLabel }}
+              </span>
+            </div>
+            <div class="bb-related-main">
+              <strong>{{ activeReservation.reservationNo }}</strong>
+              <span>{{ activeReservation.tenantName }} · {{ activeReservation.leaseDuration }}</span>
+              <span v-if="activeReservation.contract">
+                合同：{{ activeReservation.contract.contractNo }}（{{ activeReservation.contract.statusLabel }}）
+              </span>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" @click="goContracts(activeReservation.id)">
+              打开预定详情 →
+            </button>
+          </div>
+
+          <div class="bb-drawer-block">
+            <h4>资源信息</h4>
+            <div class="bb-facts">
+              <div><span>所在公路</span><strong>{{ drawerItem.road || '—' }}</strong></div>
+              <div><span>所属路段</span><strong>{{ drawerItem.section || '—' }}</strong></div>
+              <div class="span-2"><span>详细位置</span><strong>{{ drawerItem.address || '—' }}</strong></div>
+              <div><span>租赁报价</span><strong>{{ drawerItem.price == null || drawerItem.price === '' ? '面议' : '¥' + fmtPrice(drawerItem.price) + ' ' + (drawerItem.priceUnit || '') }}</strong></div>
+              <div><span>尺寸规格</span><strong>{{ drawerItem.size || '—' }}</strong></div>
+              <div><span>画面材质</span><strong>{{ drawerItem.material || '—' }}</strong></div>
+              <div><span>可视面积</span><strong>{{ drawerItem.visibleArea || '—' }}</strong></div>
+              <div class="span-2">
+                <span>经纬度</span>
+                <strong>
+                  {{ drawerItem.longitude != null && drawerItem.latitude != null
+                    ? drawerItem.longitude + ', ' + drawerItem.latitude
+                    : '未标注坐标' }}
+                </strong>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="drawerItem.description" class="bb-drawer-block">
+            <h4>补充描述</h4>
+            <p class="bb-drawer-desc">{{ drawerItem.description }}</p>
+          </div>
+        </div>
+
+        <template #footer>
+          <template v-if="drawerItem">
+            <button
+              v-if="drawerItem && !drawerItem.deleted"
+              class="btn btn-ghost drawer-foot-left"
+              type="button"
+              @click="frontView(drawerItem)"
+            >前台查看</button>
+            <button
+              v-if="drawerItem.deleted"
+              class="btn btn-primary"
+              type="button"
+              @click="restoreItem(drawerItem)"
+            >恢复广告牌</button>
+            <template v-else>
+              <button class="btn btn-danger" type="button" @click="removeItem(drawerItem)">删除</button>
+              <button
+                class="btn"
+                :class="drawerItem.status === 'AVAILABLE' ? 'btn-ghost' : 'btn-primary'"
+                type="button"
+                @click="openEditFromDrawer"
+              >编辑资料</button>
+              <button
+                v-if="drawerItem.status === 'AVAILABLE'"
+                class="btn btn-primary"
+                type="button"
+                @click="startReservation(drawerItem)"
+              >发起预定</button>
+            </template>
+          </template>
+        </template>
+      </AppDrawer>
         </div>
 
         <ContractWorkspace
           v-else-if="adminView === 'contracts'"
           :seed="reservationSeed"
+          :focus-reservation-id="contractFocusId"
           @unauthorized="onContractUnauthorized"
           @clear-seed="reservationSeed = null"
+          @focused="contractFocusId = null"
+          @go-settings="adminView = 'contractSettings'"
         />
 
         <ContractSettingsPanel
@@ -1970,7 +2502,7 @@ watch(logged, (v) => {
           <div class="panel-head">
             <div class="panel-title">知识库索引</div>
             <div class="panel-head-actions">
-              <button class="btn btn-ghost btn-sm" type="button" @click="adminView = 'apis'">API 配置</button>
+              <button class="btn btn-ghost btn-sm" type="button" @click="switchAdminView('apis')">API 配置</button>
               <button class="btn btn-ghost btn-sm" type="button" :disabled="knowledgeLoading" @click="loadKnowledge">
                 {{ knowledgeLoading ? '加载中…' : '刷新' }}
               </button>
@@ -2061,3 +2593,487 @@ watch(logged, (v) => {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* ================= 广告牌管理：列表 ================= */
+.bb-admin { display: flex; flex-direction: column; gap: 14px; }
+.bb-admin-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.bb-admin-summary strong {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.bb-admin-summary span {
+  display: block;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.bb-admin-toolbar-actions { display: flex; gap: 8px; }
+
+.bb-admin-filters {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.bb-admin-filter-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.bb-sort-select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: #fff;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.bb-sort-select:focus { border-color: var(--primary); }
+
+/* 状态标签（与前台一致的视觉语言） */
+.status-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.status-chip:hover { border-color: var(--primary-border); color: var(--primary); }
+.status-chip.active {
+  background: var(--primary-light);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+.status-chip-count {
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: #f1f4f8;
+  color: var(--text-3);
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.status-chip.active .status-chip-count { background: #fff; color: var(--primary); }
+
+.filter-search {
+  position: relative;
+  flex: 0 1 280px;
+  min-width: 180px;
+}
+.filter-search > svg {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 15px;
+  height: 15px;
+  color: var(--text-3);
+  pointer-events: none;
+}
+.filter-search input {
+  width: 100%;
+  height: 32px;
+  padding: 0 10px 0 31px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: #f8fafc;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.filter-search input:focus {
+  border-color: var(--primary);
+  background: #fff;
+  box-shadow: 0 0 0 2px rgba(26, 95, 180, 0.12);
+}
+
+.bb-table {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+.bb-table-head,
+.bb-table-row {
+  display: grid;
+  grid-template-columns: minmax(240px, 1.5fr) minmax(150px, 1fr) 130px 100px 150px 150px;
+  gap: 14px;
+  align-items: center;
+  padding: 0 16px;
+}
+.bb-table-head {
+  height: 38px;
+  background: #f7f9fb;
+  border-bottom: 1px solid var(--border-light);
+  color: var(--text-3);
+  font-size: 12px;
+}
+.bb-table-row {
+  min-height: 66px;
+  padding-top: 9px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border-light);
+  cursor: pointer;
+  transition: background 0.12s;
+  outline: none;
+}
+.bb-table-row:last-child { border-bottom: none; }
+.bb-table-row:hover,
+.bb-table-row:focus-visible { background: #f8fbff; }
+.bb-table-row.is-deleted { opacity: 0.62; background: #fafafa; }
+.bb-table-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 46px 16px;
+  color: var(--text-3);
+  font-size: 13px;
+}
+.bb-cell-main { display: flex; align-items: center; gap: 11px; min-width: 0; }
+.bb-thumb {
+  width: 62px;
+  height: 44px;
+  flex: 0 0 auto;
+  border-radius: 3px;
+  overflow: hidden;
+  background: #eef2f6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  font-size: 10px;
+}
+.bb-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.bb-main-text { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.bb-main-text strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bb-main-text span { font-size: 11px; color: var(--text-3); }
+.bb-cell-road,
+.bb-cell-price {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text);
+}
+.bb-cell-road span,
+.bb-cell-road small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bb-cell-road small,
+.bb-cell-price small { color: var(--text-3); font-size: 11px; }
+.bb-cell-price strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.bb-cell-time { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.bb-cell-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.bb-admin-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.bb-admin-foot strong { color: var(--text); font-weight: 600; }
+
+/* ================= 广告牌管理：编辑页 ================= */
+.bb-editor { display: flex; flex-direction: column; gap: 0; }
+.bb-editor-bar {
+  position: sticky;
+  top: 56px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 18px;
+  margin-bottom: 10px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+.bb-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 30px;
+  padding: 0 10px 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.bb-back-btn:hover { border-color: var(--primary-border); color: var(--primary); }
+.bb-back-btn svg { width: 15px; height: 15px; }
+.bb-editor-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.bb-editor-title h2 { font-size: 17px; font-weight: 600; color: var(--text); }
+.bb-editor-code { font-size: 12px; color: var(--text-3); }
+.bb-editor-dirty {
+  font-size: 12px;
+  color: var(--amber);
+  background: #fff7e8;
+  border-radius: 10px;
+  padding: 2px 8px;
+}
+.bb-editor-actions { margin-left: auto; display: flex; gap: 8px; flex: 0 0 auto; }
+.bb-editor-nav {
+  position: sticky;
+  top: 112px;
+  z-index: 19;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  margin-bottom: 10px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.bb-editor-nav button {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 14px;
+  background: #f5f7fa;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.bb-editor-nav button:hover {
+  border-color: var(--primary-border);
+  color: var(--primary);
+  background: var(--primary-light);
+}
+.bb-editor-nav-hint { margin-left: auto; font-size: 11px; color: var(--text-3); }
+.bb-editor-form {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+}
+.bb-editor-form .form-section {
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  margin-bottom: 12px;
+  scroll-margin-top: 190px;
+}
+.form-error-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  margin-bottom: 10px;
+  border: 1px solid #efc9c5;
+  border-radius: var(--radius);
+  background: #fdf3f2;
+  color: #a93226;
+  font-size: 13px;
+}
+.form-error-banner svg { width: 17px; height: 17px; flex: 0 0 auto; }
+.form-field-hint {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.6;
+}
+.form-field-hint.is-warn { color: var(--amber); }
+.radio-item.disabled { opacity: 0.45; cursor: not-allowed; }
+.bb-editor-foot-hint { font-size: 12px; color: var(--text-3); }
+
+/* ================= 广告牌详情抽屉 ================= */
+.bb-drawer { display: flex; flex-direction: column; gap: 18px; }
+.bb-drawer-cover {
+  position: relative;
+  border-radius: 5px;
+  overflow: hidden;
+  background: #eef2f6;
+  aspect-ratio: 16 / 8;
+}
+.bb-drawer-cover img { width: 100%; height: 100%; object-fit: cover; }
+.bb-drawer-cover.is-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  font-size: 12px;
+  border: 1px dashed var(--border);
+}
+.bb-drawer-cover-count {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.62);
+  color: #fff;
+  font-size: 11px;
+}
+.bb-drawer-block h4 {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 9px;
+}
+.bb-drawer-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+.bb-drawer-block-head h4 { margin-bottom: 0; }
+.bb-lock-hint {
+  font-size: 11px;
+  color: var(--amber);
+  background: #fff7e8;
+  border-radius: 9px;
+  padding: 2px 7px;
+}
+.bb-quick-status {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.bb-status-btn {
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #fff;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.bb-status-btn:hover:not(:disabled) { border-color: var(--primary-border); color: var(--primary); }
+.bb-status-btn.active {
+  border-color: var(--primary);
+  background: var(--primary-light);
+  color: var(--primary);
+  font-weight: 600;
+}
+.bb-status-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.bb-drawer-note {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  line-height: 1.65;
+}
+.bb-drawer-note.is-warn { color: var(--amber); }
+.bb-related-card {
+  padding: 12px 14px;
+  border: 1px solid var(--primary-border);
+  border-radius: 5px;
+  background: #f5f9ff;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-start;
+}
+.bb-related-head { display: flex; align-items: center; gap: 8px; }
+.bb-related-title { font-size: 12px; font-weight: 600; color: var(--primary); }
+.bb-related-main { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--text-2); }
+.bb-related-main strong { font-size: 13px; color: var(--text); font-weight: 600; }
+.bb-facts {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 9px 16px;
+}
+.bb-facts > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.bb-facts .span-2 { grid-column: span 2; }
+.bb-facts span { font-size: 11px; color: var(--text-3); }
+.bb-facts strong {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+  word-break: break-all;
+}
+.bb-drawer-desc {
+  font-size: 12.5px;
+  color: var(--text-2);
+  line-height: 1.75;
+  white-space: pre-line;
+}
+
+@media (max-width: 1100px) {
+  .bb-table-head { display: none; }
+  .bb-table-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 12px;
+    padding: 12px 14px;
+  }
+  .bb-cell-main { grid-column: 1 / 2; }
+  .bb-cell-status { grid-column: 2 / 3; justify-self: end; }
+  .bb-cell-road { grid-column: 1 / 2; }
+  .bb-cell-price { grid-column: 2 / 3; justify-self: end; text-align: right; }
+  .bb-cell-time { display: none; }
+  .bb-cell-actions { grid-column: 1 / -1; justify-content: flex-end; }
+  .bb-admin-filters { gap: 8px; }
+  .bb-admin-filter-right { margin-left: 0; width: 100%; }
+  .filter-search { flex: 1 1 auto; }
+  .bb-editor-bar {
+    position: static;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+  }
+  .bb-editor-actions { margin-left: 0; width: 100%; justify-content: flex-end; }
+  .bb-editor-nav { position: static; padding: 8px 12px; }
+  .bb-editor-nav-hint { display: none; }
+  .bb-editor-form .form-section { margin: 0 0 10px; }
+  .bb-admin-foot { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .bb-facts { grid-template-columns: 1fr; }
+  .bb-facts .span-2 { grid-column: span 1; }
+}
+</style>

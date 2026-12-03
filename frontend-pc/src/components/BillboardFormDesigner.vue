@@ -12,6 +12,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { toast } from '../utils/toast'
+import { confirm } from '../utils/confirm'
 
 const props = defineProps({
   columns: { type: Array, default: () => [] },
@@ -544,11 +545,14 @@ async function saveDesign() {
     const detail = structural
       .map(({ field, original }) => `· ${field.label}：${typeLabel(original.inputType)} → ${typeLabel(field.inputType)}`)
       .join(nl)
-    const ok = window.confirm(
-      `有 ${structural.length} 个字段将修改数据库列类型 / 长度。` + nl + nl
-      + detail + nl + nl
-      + '保存后会执行 ALTER TABLE，已有数据会按新类型转换，可能丢失精度或格式。确认继续？',
-    )
+    const ok = await confirm({
+      title: '确认修改字段结构？',
+      message: `有 ${structural.length} 个字段将修改数据库列类型 / 长度。` + nl + nl
+        + detail + nl + nl
+        + '保存后会执行 ALTER TABLE，已有数据会按新类型转换，可能丢失精度或格式。确认继续？',
+      confirmText: '修改结构',
+      danger: true,
+    })
     if (!ok) return
   }
 
@@ -574,16 +578,31 @@ async function saveDesign() {
   }
 }
 
-function resetDraft() {
+async function resetDraft() {
   if (!dirty.value) return
-  if (!window.confirm('放弃未保存的表单设计修改？')) return
+  const ok = await confirm({
+    title: '放弃未保存的表单设计？',
+    message: '当前表单设计尚未保存，恢复后将回到上次保存的版本。',
+    confirmText: '放弃修改',
+    cancelText: '继续编辑',
+    danger: true,
+  })
+  if (!ok) return
   syncFromColumns(props.columns)
   toast('已恢复为上次保存的设计')
 }
 
-function refresh() {
+async function refresh() {
   if (saving.value) return
-  if (dirty.value && !window.confirm('刷新会放弃未保存的修改，确定继续？')) return
+  if (dirty.value) {
+    const ok = await confirm({
+      title: '刷新并放弃修改？',
+      message: '刷新会重新读取数据库中的字段配置，未保存的设计修改将丢失。',
+      confirmText: '刷新',
+      danger: true,
+    })
+    if (!ok) return
+  }
   emit('refresh')
 }
 
