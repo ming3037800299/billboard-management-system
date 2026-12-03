@@ -1226,7 +1226,9 @@ function canEditReservation(reservation) {
                     {{ r.contract.statusLabel }}
                   </span>
                 </div>
-                <div v-else class="cw-sub cw-flow-sub">未生成合同</div>
+                <div v-else-if="stageOf(r) === 'toContract'" class="cw-sub cw-flow-sub">未生成合同</div>
+                <div v-else-if="stageOf(r) === 'cancelled'" class="cw-sub cw-flow-sub">预定已取消</div>
+                <div v-else class="cw-sub cw-flow-sub">合同已归档</div>
                 <div v-if="terminalLabel(r)" class="cw-sub cw-flow-terminal">{{ terminalLabel(r) }}</div>
               </td>
               <td class="actions" @click.stop>
@@ -1579,8 +1581,18 @@ function canEditReservation(reservation) {
         </div>
 
         <div v-if="!currentContract" class="cw-contract-empty is-compact">
-          <strong>尚未生成合同</strong>
-          <p>使用上方「下一步」选择模板生成 Word 合同，或直接上传已经线下签署的合同。</p>
+          <template v-if="currentReservation.status === 'COMPLETED'">
+            <strong>合同已完成并归档</strong>
+            <p>可在「合同档案」中查看该合同的终稿、验真码与文件版本。</p>
+          </template>
+          <template v-else-if="currentReservation.status === 'CANCELLED'">
+            <strong>预定已取消</strong>
+            <p>该预定已取消，广告牌已释放；如需继续投放请重新发起预定。</p>
+          </template>
+          <template v-else>
+            <strong>尚未生成合同</strong>
+            <p>使用上方「下一步」选择模板生成 Word 合同，或直接上传已经线下签署的合同。</p>
+          </template>
         </div>
 
         <template v-else>
